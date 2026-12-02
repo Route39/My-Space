@@ -5,6 +5,7 @@ import api from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, StatusBadge } from "@/components/common";
 import CheckInCard from "@/components/CheckInCard";
+import SelfieThumb from "@/components/SelfieThumb";
 import { EmptyState } from "@/components/ui-bits";
 import { Input } from "@/components/ui/input";
 import {
@@ -91,7 +92,7 @@ function MonthCalendar({ month, history }) {
           if (!d) return <div key={"e" + i} />;
           const rec = byDate[`${month}-${String(d).padStart(2, "0")}`];
           return (
-            <div key={d} title={rec ? `${rec.status}${rec.hours ? " · " + rec.hours + "h" : ""}${rec.is_manual ? ` · Manually changed: ${rec.manual_from || "—"} → ${rec.manual_to || rec.status} by ${rec.changed_by_name || "Admin"}${rec.changed_by_role ? " (" + rec.changed_by_role + ")" : ""}` : ""}` : ""}
+            <div key={d} title={rec ? `${rec.status}${rec.hours ? " · " + rec.hours + "h" : ""}${rec.is_manual ? ` · Manually changed: ${rec.manual_from || "—"} → ${rec.manual_to || rec.status} by ${rec.changed_by_name || "Admin"}${rec.changed_by_role ? " (" + rec.changed_by_role + ")" : ""}${rec.status_reason ? " · Reason: " + rec.status_reason : ""}` : ""}` : ""}
               className={`rounded-lg sm:rounded-xl min-h-[44px] sm:min-h-[64px] p-1 sm:p-2 flex flex-col justify-between border border-slate-100 ${rec ? CAL_COLORS[rec.status] || "bg-slate-100 text-slate-600" : "bg-white text-slate-400"}`}>
               <span className="text-xs sm:text-sm font-semibold">{d}</span>
               {rec && <span className="text-[8px] sm:text-[10px] leading-tight font-medium truncate">{rec.status}</span>}
@@ -168,7 +169,7 @@ function StaffAttendance() {
                   <tr key={a.id} className="border-t border-slate-50 hover:bg-slate-50/80 transition-colors">
                     <td className="px-5 py-3 font-medium text-slate-700">{shortDate(a.date)}</td>
                     <td className="px-3 py-3 text-slate-600">
-                      <div>{timeStr(a.check_in)}</div><LocLink addr={a.check_in_address} lat={a.check_in_lat} lng={a.check_in_lng} />
+                      <div className="flex items-center gap-2">{timeStr(a.check_in)}{a.check_in_selfie_id && <SelfieThumb id={a.check_in_selfie_id} />}</div><LocLink addr={a.check_in_address} lat={a.check_in_lat} lng={a.check_in_lng} />
                       {a.check_in_office && (
                         <div className="flex items-center gap-1 text-[11px] text-emerald-600 font-medium mt-0.5">
                           <MapPin className="w-3 h-3" />
@@ -178,7 +179,7 @@ function StaffAttendance() {
                     </td>
                     <td className="px-3 py-3 text-slate-600">{timeStr(a.check_out)}<LocLink addr={a.check_out_address} lat={a.check_out_lat} lng={a.check_out_lng} /></td>
                     <td className="px-3 py-3 text-slate-600">{a.hours ? `${a.hours}h` : "—"}</td>
-                    <td className="px-5 py-3"><StatusBadge status={a.status} /><ManualChangeNote rec={a} />{a.status_reason_by && <p className="text-[11px] text-slate-500 mt-1 max-w-[220px]">Marked by {a.status_reason_by}</p>}</td>
+                    <td className="px-5 py-3"><StatusBadge status={a.status} /><ManualChangeNote rec={a} />{a.status_reason && <p className="text-[11px] text-slate-500 mt-1 max-w-[220px]">Reason: {a.status_reason}{a.status_reason_by ? " — " + a.status_reason_by : ""}</p>}</td>
                   </tr>
                 ))}
               </tbody>
@@ -218,7 +219,7 @@ function AdminAttendance({ user }) {
   const [hd, setHd] = useState(null);
   const [hdReason, setHdReason] = useState("");
   const mark = async (empId, st, reason) => {
-    if (st === "Half Day" && !reason) { const r = rows.find((x) => x.employee_id === empId); setHdReason(""); setHd({ empId, name: r?.employee_name || r?.name || "" }); return; }
+    if (!reason) { const r = rows.find((x) => x.employee_id === empId); setHdReason(""); setHd({ empId, name: r?.employee_name || r?.name || "", status: st }); return; }
     await api.post("/attendance/mark", null, { params: { employee_id: empId, date, status: st, ...(reason ? { reason } : {}) } }); toast.success("Attendance updated"); load();
   };
   const submitHd = async () => { if (!hdReason.trim()) return; await mark(hd.empId, hd.status || "Half Day", hdReason.trim()); setHd(null); };
@@ -304,10 +305,10 @@ function AdminAttendance({ user }) {
                       )}
                     </div>
                   </td>
-                  <td className="px-3 py-3 text-slate-600">{timeStr(r.check_in)}<LocLink addr={r.check_in_address} lat={r.check_in_lat} lng={r.check_in_lng} /></td>
+                  <td className="px-3 py-3 text-slate-600"><div className="flex items-center gap-2">{timeStr(r.check_in)}{r.check_in_selfie_id && <SelfieThumb id={r.check_in_selfie_id} />}</div><LocLink addr={r.check_in_address} lat={r.check_in_lat} lng={r.check_in_lng} /></td>
                   <td className="px-3 py-3 text-slate-600">{timeStr(r.check_out)}<LocLink addr={r.check_out_address} lat={r.check_out_lat} lng={r.check_out_lng} /></td>
                   <td className="px-3 py-3 text-slate-600">{r.hours ? `${r.hours}h` : "—"}</td>
-                  <td className="px-3 py-3"><StatusBadge status={r.status} /><ManualChangeNote rec={r} />{(r.status_reason || r.status === "Half Day") && <p className="text-[11px] text-slate-500 mt-1 max-w-[200px] flex items-center gap-1"><span className="truncate" title={r.status_reason || ""}>{r.status_reason || "Add reason"}{r.status_reason_by ? " — " + r.status_reason_by : ""}</span><button type="button" title="Edit reason" onClick={(ev) => { ev.stopPropagation(); setHdReason(r.status_reason || ""); setHd({ empId: r.employee_id, name: r.name, status: r.status }); }} className="text-emerald-600 hover:text-emerald-800 shrink-0"><Pencil className="w-3 h-3" /></button></p>}</td>
+                  <td className="px-3 py-3"><StatusBadge status={r.status} /><ManualChangeNote rec={r} />{(r.status_reason || r.status === "Half Day") && <p className="text-[11px] text-slate-500 mt-1 max-w-[260px] flex items-start gap-1"><span className="break-words whitespace-normal" title={r.status_reason || ""}>{r.status_reason ? "Reason: " + r.status_reason : "Add reason"}{r.status_reason_by ? " — " + r.status_reason_by : ""}</span><button type="button" title="Edit reason" onClick={(ev) => { ev.stopPropagation(); setHdReason(r.status_reason || ""); setHd({ empId: r.employee_id, name: r.name, status: r.status }); }} className="text-emerald-600 hover:text-emerald-800 shrink-0"><Pencil className="w-3 h-3" /></button></p>}</td>
                   {(user.role === "admin" || user.role === "admin_staff") && (
                     <td className="px-5 py-3">
                       <Select value={r.status} onValueChange={(v) => mark(r.employee_id, v)}>
@@ -324,7 +325,7 @@ function AdminAttendance({ user }) {
       </div>
       <Dialog open={!!hd} onOpenChange={(o) => { if (!o) setHd(null); }}>
         <DialogContent className="rounded-2xl">
-          <DialogHeader><DialogTitle>Half Day Reason{hd?.name ? " – " + hd.name : ""}</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>{hd?.status || "Half Day"} Reason{hd?.name ? " – " + hd.name : ""}</DialogTitle></DialogHeader>
           <textarea autoFocus rows={3} value={hdReason} onChange={(ev) => setHdReason(ev.target.value)} placeholder="Enter reason..." className="w-full rounded-xl border border-slate-200 p-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
           <DialogFooter><Button variant="outline" className="rounded-xl" onClick={() => setHd(null)}>Cancel</Button><Button disabled={!hdReason.trim()} onClick={submitHd} className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white">Submit</Button></DialogFooter>
         </DialogContent>

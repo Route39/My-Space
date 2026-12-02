@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import api from "@/lib/api";
 import { timeStr } from "@/lib/format";
 import { ProgressRing, Confetti } from "@/components/ui-bits";
+import SelfieCheckIn from "@/components/SelfieCheckIn";
 
 function fmt(sec) {
   const s = Math.max(0, Math.floor(sec));
@@ -109,24 +110,68 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
   const shiftH = shiftHours(shift);
 
   const [geoAlert, setGeoAlert] = useState(null);
+  const [isOps, setIsOps] = useState(false);
+  const [selfie, setSelfie] = useState(null);
+  useEffect(() => {
+    api.get("/checkin/stamp-info").then(({ data }) => setIsOps(!!data?.is_ops)).catch(() => {});
+  }, []);
+
+  // Operations team: GPS -> selfie with stamp -> auto check-in
+  const startOpsCheckIn = async () => {
+    setBusy(true);
+    setGeoAlert(null);
+    try {
+      setStatusText("Getting GPS…");
+      const pos = await getPosition();
+      const lat = pos.coords.latitude, lng = pos.coords.longitude;
+      setStatusText("Opening camera…");
+      const { data } = await api.get("/checkin/stamp-info", { params: { lat, lng } });
+      setSelfie({ ...data, lat, lng, accuracy: pos.coords.accuracy, skew: new Date(data.now).getTime() - Date.now() });
+    } catch (e) {
+      const msg = e.response?.data?.detail || e.message || "Could not start check-in";
+      setGeoAlert({ type: "gps_error", message: msg });
+      toast.error(msg);
+      setBusy(false);
+      setStatusText("");
+    }
+  };
+  const closeSelfie = () => { setSelfie(null); setBusy(false); setStatusText(""); };
+  const submitSelfie = async (dataUrl) => {
+    try {
+      const { lat, lng, accuracy } = selfie;
+      await api.post("/attendance/checkin", { lat, lng, accuracy, selfie: dataUrl });
+      toast.success("Checked in successfully");
+      onChange && onChange();
+    } catch (e) {
+      const m = e.response?.data?.detail;
+      if (m === "Already checked in") onChange && onChange();
+      toast.error(m || "Check-in failed");
+    } finally {
+      closeSelfie();
+    }
+  };
 
   const doCheckIn = async () => {
+    if (isOps) return startOpsCheckIn();
     setBusy(true);
     setGeoAlert(null);
     let locError = null;
     try {
       let loc = {};
-      const geoOn = new Date().getDay() !== 0 && await isGeofenceOn();  // Sunday: no location needed
-      if (geoOn) {
+      const isSunday = new Date().getDay() === 0;  // Sunday: no location needed
+      const geoOn = !isSunday && await isGeofenceOn();
+      if (!isSunday) {
         setStatusText("Getting GPS…");
         try {
           const pos = await getPosition();
           loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy };
         } catch (err) {
-          locError = err.message;
-          setGeoAlert({ type: "gps_error", message: locError });
-          toast.error(locError);
-          return;
+          if (geoOn) {
+            locError = err.message;
+            setGeoAlert({ type: "gps_error", message: locError });
+            toast.error(locError);
+            return;
+          }
         }
       }
       setStatusText(geoOn ? "Verifying Geofence…" : "Checking in…");
@@ -155,7 +200,7 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
     setBusy(true);
     try {
       let loc = {};
-      if (await isGeofenceOn()) { try { const pos = await getPosition(); loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy }; } catch (_) { /* checkout without GPS */ } }
+      if (isOps || new Date().getDay() !== 0) { try { const pos = await getPosition(); loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy }; } catch (_) { /* checkout without GPS */ } }
       await api.post("/attendance/checkout", loc);
       setCelebrate(true); setTimeout(() => setCelebrate(false), 1200);
       toast.success("Checked out. Have a good day!");
@@ -172,6 +217,7 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
   return (
     <div className="relative rounded-3xl bg-gradient-to-br from-slate-900 to-slate-800 text-white p-6 overflow-hidden">
       {celebrate && <Confetti />}
+      <SelfieCheckIn open={!!selfie} info={selfie} onClose={closeSelfie} onCapture={submitSelfie} />
       <div className="absolute -top-16 -right-16 w-48 h-48 rounded-full bg-emerald-500/20 blur-2xl" />
       <div className="flex items-center gap-1.5 text-slate-300 text-sm relative">
         <Sun className="w-4 h-4 text-amber-400" /> Your Workday

@@ -279,6 +279,8 @@ class CommentIn(BaseModel):
 
 class CompanyIn(BaseModel):
     late_excuses_per_month: int | None = None
+    late_penalty: Optional[str] = None
+    half_day_after: Optional[str] = None
     permissions_per_month: int | None = None
     name: Optional[str] = None
     address: Optional[str] = None
@@ -324,6 +326,12 @@ def shift_auto_hours(shift: Optional[dict]) -> float:
         return AUTO_CHECKOUT_HOURS
 
 
+from pathlib import Path
+SELFIE_DIR = Path(__file__).parent / "uploads" / "selfies"
+
+FIRST_HALF_LEAVE_START = "13:30"  # 1st-half leave: check in by 13:30 (+ shift grace)
+
+
 def compute_status(check_in_iso: str, shift: Optional[dict]) -> str:
     ci = datetime.fromisoformat(check_in_iso)
     if shift and shift.get("start_time"):
@@ -340,7 +348,7 @@ def compute_status(check_in_iso: str, shift: Optional[dict]) -> str:
 
 
 LATE_EXCUSES_PER_MONTH = 2
-PERMISSIONS_PER_MONTH = 3
+PERMISSIONS_PER_MONTH = 2
 
 
 async def get_policy(org_id: str) -> tuple:
@@ -348,6 +356,16 @@ async def get_policy(org_id: str) -> tuple:
     c = await db.companies.find_one({"id": org_id}, {"_id": 0, "late_excuses_per_month": 1, "permissions_per_month": 1}) or {}
     return (int(c.get("late_excuses_per_month", LATE_EXCUSES_PER_MONTH)),
             int(c.get("permissions_per_month", PERMISSIONS_PER_MONTH)))
+
+
+LATE_PENALTY = "Half Day"
+HALF_DAY_AFTER = "11:30"
+
+
+async def get_late_rules(org_id: str) -> tuple:
+    """Status after excuses run out, and the time after which check-in is Half Day."""
+    c = await db.companies.find_one({"id": org_id}, {"_id": 0, "late_penalty": 1, "half_day_after": 1}) or {}
+    return (c.get("late_penalty") or LATE_PENALTY, c.get("half_day_after") or HALF_DAY_AFTER)
 
 
 def is_week_off(date_str: str) -> bool:
@@ -569,6 +587,13 @@ async def update_company(body: CompanyIn, user: dict = Depends(require_roles("ad
     for k in ("late_excuses_per_month", "permissions_per_month"):
         if k in upd and not 0 <= upd[k] <= 31:
             raise HTTPException(status_code=400, detail=f"{k} must be between 0 and 31")
+    if "late_penalty" in upd and upd["late_penalty"] != "Half Day":
+        raise HTTPException(status_code=400, detail="late_penalty must be Half Day")
+    if "half_day_after" in upd:
+        try:
+            parse_hm(upd["half_day_after"])
+        except Exception:
+            raise HTTPException(status_code=400, detail="half_day_after must be HH:MM")
     await db.companies.update_one({"id": user["org_id"]}, {"$set": upd})
     return await db.companies.find_one({"id": user["org_id"]}, {"_id": 0})
 
@@ -1053,6 +1078,25 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
     return await db.users.find_one({"id": user["id"]}, {"_id": 0, "password": 0, "password_hash": 0})
 
 
+class ChangePasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@api.post("/auth/change-password")
+async def change_password(body: ChangePasswordIn, user: dict = Depends(get_current_user)):
+    full = await db.users.find_one({"id": user["id"]})
+    # 400 (not 401) so the frontend does not treat it as an expired session
+    if not full or not verify_password(body.current_password or "", full.get("password_hash") or ""):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    if len(body.new_password or "") < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters")
+    if body.current_password == body.new_password:
+        raise HTTPException(status_code=400, detail="New password must be different")
+    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(body.new_password)}})
+    return {"ok": True}
+
+
 class DeleteAccountIn(BaseModel):
     password: str
 
@@ -1106,6 +1150,7 @@ GEOFENCED_WORK_MODES = ("Office",)   # Work from Home / Hybrid staff can check i
 
 
 class CheckInIn(BaseModel):
+    selfie: Optional[str] = None  # data URL (Operations check-in)
     lat: Optional[float] = None
     lng: Optional[float] = None
     accuracy: Optional[float] = None
@@ -1159,12 +1204,21 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
     if existing and existing.get("check_in"):
         raise HTTPException(status_code=400, detail="Already checked in")
 
+    is_ops = (emp.get("department") or "").strip().lower() == "operations"
+    if is_ops:
+        if body is None or body.lat is None or body.lng is None:
+            raise HTTPException(status_code=400, detail="Location is required to check in. Turn on GPS and try again.")
+        if not body.selfie or not body.selfie.startswith("data:image"):
+            raise HTTPException(status_code=400, detail="Selfie is required to check in.")
+        if len(body.selfie) > 3_000_000:
+            raise HTTPException(status_code=400, detail="Photo is too large. Please retake.")
     # ---- office geofence ----
     geo = {}
     company = await db.companies.find_one({"id": user["org_id"]}, {"_id": 0}) or {}
     targets = []
-    if (not is_week_off(today) and company.get("geofence_enabled") and (emp.get("work_mode") or "Office") in GEOFENCED_WORK_MODES
-            and (emp.get("location") or "").strip().lower() != "remote"):
+    if (not is_ops and not is_week_off(today) and company.get("geofence_enabled") and (emp.get("work_mode") or "Office") in GEOFENCED_WORK_MODES
+            and (emp.get("location") or "").strip().lower() != "remote"
+            and not (existing and existing.get("status") == "Work from Home")):
         # Fetch all registered office locations for the company so staff can punch at any office/hub they visit
         all_locs = await db.locations.find({"org_id": user["org_id"]}, {"_id": 0}).to_list(100)
         
@@ -1216,10 +1270,26 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         geo = {"check_in_lat": body.lat, "check_in_lng": body.lng, "check_in_distance_m": round(dist),
                "check_in_office": hit["name"], "check_in_place": hit["kind"]}
         
+    wfh_today = ((emp.get("work_mode") or "Office") not in GEOFENCED_WORK_MODES
+                 or (emp.get("location") or "").strip().lower() == "remote"
+                 or bool(existing and existing.get("status") == "Work from Home"))
+    if wfh_today and not is_week_off(today) and (body is None or body.lat is None or body.lng is None):
+        raise HTTPException(status_code=400, detail="Please allow location access to check in (required for Work from Home).")
     if body is not None and body.lat is not None and body.lng is not None:
         geo.setdefault("check_in_lat", body.lat); geo.setdefault("check_in_lng", body.lng)
         geo["check_in_address"] = await addr_from_latlng(body.lat, body.lng)
     shift = await db.shifts.find_one({"id": emp.get("shift_id")}, {"_id": 0}) if emp.get("shift_id") else None
+    if is_ops and body and body.selfie:
+        selfie_id = uid()
+        import base64
+        SELFIE_DIR.mkdir(parents=True, exist_ok=True)
+        await db.selfies.insert_one({"id": selfie_id, "image": body.selfie})
+        geo["check_in_selfie_id"] = selfie_id
+    # Approved 1st-half leave today -> late is counted from 13:30 instead of shift start
+    hd_leave = await db.leaves.find_one({"employee_id": emp["id"], "status": "Approved", "from_date": today,
+                                         "half_day_type": {"$regex": "1st|first", "$options": "i"}}, {"_id": 0, "id": 1})
+    if hd_leave:
+        shift = {**(shift or {}), "start_time": FIRST_HALF_LEAVE_START}
     ci = now_ist().isoformat()
     status = compute_status(ci, shift)
     
@@ -1237,7 +1307,12 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         })
         late_count = prior_late + 1
         if late_count > late_limit:
+            late_penalty, half_after = await get_late_rules(user["org_id"])
             status = "Half Day"
+            ci_dt = datetime.fromisoformat(ci) if isinstance(ci, str) else ci
+            hh, mm = parse_hm(half_after)
+            if (ci_dt.hour, ci_dt.minute) > (hh, mm):
+                status = "Half Day"
 
     if existing:
         if existing.get("status") == "Leave":
@@ -1245,13 +1320,13 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         new_status = status if existing.get("status") in ("Leave", "Week Off") else existing.get("status", status)
         upd = {"check_in": ci, "check_out": None, "hours": 0, "auto_checkout": False, "status": new_status, "late_checkin": late_checkin, **geo}
         if new_status == "Half Day" and not existing.get("status_reason"):
-            upd.update(SYS_HALF_DAY)
+            upd.update({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"})
         await db.attendance.update_one({"id": existing["id"]}, {"$set": upd})
         doc = await db.attendance.find_one({"id": existing["id"]}, {"_id": 0})
     else:
         doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
                "date": today, "check_in": ci, "check_out": None, "hours": 0, "status": status,
-               "late_checkin": late_checkin, **geo, **(SYS_HALF_DAY if status == "Half Day" else {})}
+               "late_checkin": late_checkin, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {})}
         await db.attendance.insert_one(doc)
         doc.pop("_id", None)
     doc["late_count_month"] = late_count
@@ -1276,7 +1351,7 @@ async def auto_checkout_penalty(att: dict) -> dict:
         "employee_id": att["employee_id"], "id": {"$ne": att["id"]},
         "date": {"$regex": f"^{month}"}, "auto_checkout": True})
     if prior >= AUTO_CHECKOUT_FREE_DAYS_PER_MONTH:
-        return {"status": "Half Day", "auto_half_day": True, **SYS_HALF_DAY}
+        return {"status": "Half Day", "auto_half_day": True, "status_reason": f"Forgot to check out {prior + 1} times this month (only {AUTO_CHECKOUT_FREE_DAYS_PER_MONTH} allowed)", "status_reason_by": "System"}
     return {}
 
 
@@ -1305,6 +1380,8 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
     limit = ci_dt + timedelta(hours=shift_auto_hours(shift))
     now = now_ist()
     update = {}
+    if (emp.get("department") or "").strip().lower() == "operations" and (body is None or body.lat is None or body.lng is None):
+        raise HTTPException(status_code=400, detail="Location is required to check out. Turn on GPS and try again.")
     if body and body.lat is not None and body.lng is not None:
         update.update(check_out_lat=body.lat, check_out_lng=body.lng, check_out_address=await addr_from_latlng(body.lat, body.lng))
     if now >= limit:  # forgot to checkout earlier -> cap at 10 hrs
@@ -1447,6 +1524,7 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
             "check_out_address": a.get("check_out_address") if a else None,
             "check_in_lat": a.get("check_in_lat") if a else None, "check_in_lng": a.get("check_in_lng") if a else None,
             "check_out_lat": a.get("check_out_lat") if a else None, "check_out_lng": a.get("check_out_lng") if a else None,
+            "check_in_selfie_id": a.get("check_in_selfie_id") if a else None,
         })
     _amap = {a["id"]: a for a in att}
     for r in rows:
@@ -1667,8 +1745,12 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="No employee profile")
     if body.to_date < body.from_date:
         raise HTTPException(status_code=400, detail="To date must be after from date")
+    if body.category == "Permission":
+        used, perm_limit = await permission_usage(emp["id"], user["org_id"], body.from_date[:7])
+        if used >= perm_limit:
+            pass  # over the monthly limit: allowed, marked Half Day on approval
     doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
-           "employee_name": emp["name"], "leave_type": body.leave_type,
+           "employee_name": emp["name"], "leave_type": "Permission" if body.category == "Permission" else body.leave_type,
            "from_date": body.from_date, "to_date": body.to_date,
            "days": days_between(body.from_date, body.to_date),
            "reason": body.reason, "status": "Pending",
@@ -1692,6 +1774,25 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
     return doc
 
 
+async def permission_usage(emp_id: str, org_id: str, month: str) -> tuple:
+    """Pending + Approved permissions in the month (rejected ones don't count)."""
+    used = await db.leaves.count_documents({
+        "employee_id": emp_id, "category": "Permission",
+        "status": {"$in": ["Pending", "Approved"]},
+        "from_date": {"$regex": f"^{month}"}})
+    _, perm_limit = await get_policy(org_id)
+    return used, perm_limit
+
+
+@api.get("/leaves/permission-usage")
+async def get_permission_usage(month: Optional[str] = None, user: dict = Depends(get_current_user)):
+    emp = await get_employee_for_user(user)
+    if not emp:
+        return {"used": 0, "limit": 0}
+    used, perm_limit = await permission_usage(emp["id"], user["org_id"], month or now_ist().strftime("%Y-%m"))
+    return {"used": used, "limit": perm_limit}
+
+
 @api.get("/leaves/log")
 async def leaves_log(user: dict = Depends(get_current_user)):
     if user.get("role") not in ("admin", "admin_staff", "super_admin", "team_leader"):
@@ -1699,12 +1800,52 @@ async def leaves_log(user: dict = Depends(get_current_user)):
     return await db.leaves.find({"org_id": user["org_id"]}, {"_id": 0}).sort([("created_at", -1), ("from_date", -1)]).to_list(2000)
 
 
+MONTHLY_LEAVE_LIMIT = 5
+
+async def monthly_leave_balance(emp_id: str) -> dict:
+    """Leave balance = 5 per month (Casual + Sick combined), resets each month (IST)."""
+    from datetime import timedelta
+    ym = (now_utc() + timedelta(hours=5, minutes=30)).strftime("%Y-%m")
+    used = 0
+    async for l in db.leaves.find({"employee_id": emp_id, "status": "Approved",
+                                   "leave_type": {"$in": ["Casual Leave", "Sick Leave"]},
+                                   "from_date": {"$regex": f"^{ym}"}}, {"days": 1}):
+        used += l.get("days") or 0
+    return {"employee_id": emp_id, "casual": MONTHLY_LEAVE_LIMIT, "sick": 0,
+            "used_casual": used, "used_sick": 0}
+
+
+@api.get("/checkin/stamp-info")
+async def checkin_stamp_info(lat: Optional[float] = None, lng: Optional[float] = None, user: dict = Depends(get_current_user)):
+    """Server time + address for the Operations selfie stamp."""
+    emp = await get_employee_for_user(user) or {}
+    company = await db.companies.find_one({"id": user["org_id"]}, {"_id": 0, "name": 1}) or {}
+    return {"now": now_ist().isoformat(), "address": (await addr_from_latlng(lat, lng)) if lat is not None and lng is not None else None,
+            "name": emp.get("name") or user.get("name"), "company": company.get("name") or "Route39",
+            "is_ops": (emp.get("department") or "").strip().lower() == "operations"}
+
+
+@api.get("/attendance/selfie/{selfie_id}")
+async def get_attendance_selfie(selfie_id: str, user: dict = Depends(get_current_user)):
+    att = await db.attendance.find_one({"check_in_selfie_id": selfie_id, "org_id": user["org_id"]}, {"_id": 0, "employee_id": 1})
+    sd = await db.selfies.find_one({"id": selfie_id}, {"_id": 0, "image": 1})
+    f = SELFIE_DIR / f"{selfie_id}.jpg"
+    if not att or (not sd and not f.exists()):
+        raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] not in ("admin", "admin_staff", "team_leader") and att["employee_id"] != user.get("employee_id_ref"):
+        raise HTTPException(status_code=403, detail="Not allowed")
+    if sd:
+        return {"image": sd["image"]}
+    import base64
+    return {"image": "data:image/jpeg;base64," + base64.b64encode(f.read_bytes()).decode()}
+
+
 @api.get("/leaves/me")
 async def my_leaves(user: dict = Depends(get_current_user)):
     emp = await get_employee_for_user(user)
     if not emp:
         return {"balance": None, "leaves": []}
-    bal = await db.leave_balances.find_one({"employee_id": emp["id"]}, {"_id": 0})
+    bal = await monthly_leave_balance(emp["id"])
     leaves = await db.leaves.find({"employee_id": emp["id"]}, {"_id": 0}).sort("applied_at", -1).to_list(100)
     return {"balance": bal, "leaves": leaves}
 
@@ -2032,7 +2173,7 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
     results = []
     for e in emps:
         salary = e.get("monthly_salary", 0)
-        per_day = salary / 30
+        per_day = salary / calendar.monthrange(int(month[:4]), int(month[5:7]))[1]  # salary / days in month
         att = await db.attendance.find({"employee_id": e["id"], "date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(200)
         present_days = 0
         overtime_hours = 0
@@ -2059,8 +2200,7 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
         paid_leave_days = sum(l["days"] for l in paid_leaves)
         
         payable_days = present_days + paid_leave_days
-        wd31 = 1 if extra_dim and date(int(month[:4]), int(month[5:7]), 31).weekday() != 6 else 0
-        lop_days = max(0, (wd - wd31) - (payable_days - d31))
+        lop_days = max(0, wd - payable_days)  # 31st counted like any other day
         lop = round(per_day * lop_days, 2)
         overtime = 0  # round((per_day / 8) * overtime_hours, 2)  # overtime disabled
         prev = await db.payroll.find_one({"employee_id": e["id"], "month": month}) or {}
@@ -2068,14 +2208,14 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
         deduction = prev.get("deduction", 0)
         extras = {k: prev.get(k, 0) for k in EXTRA_KEYS}
         extras["extra_duty_days"] = sun_days
-        extras["extra_day_count"] = d31
-        extras["extra_day"] = round(per_day * d31, 2)  # 31st day pay (only if present)
+        extras["extra_day_count"] = 0
+        extras["extra_day"] = 0  # no separate 31st-day pay
         if not prev.get("extra_duty_manual"):
-            extras["extra_duty"] = round((salary / 30) * sun_days, 2)  # Sunday duty = salary / 30
+            extras["extra_duty"] = round(per_day * sun_days, 2)  # Sunday duty = salary / days in month
         if prev.get("att_manual"):
             wd_m = prev.get("working_days") or wd
             lop_days = max(0, wd_m - prev.get("present_days", 0))
-            lop = round((salary / 30) * lop_days, 2)
+            lop = round(per_day * lop_days, 2)
             extras.update(extra_day=0, extra_day_count=0, att_manual=True, working_days=wd_m, present_days=prev.get("present_days", 0), weekly_off=prev.get("weekly_off", 0))
         net = calc_net(salary, lop, overtime, incentive, deduction, extras)
         existing = await db.payroll.find_one({"employee_id": e["id"], "month": month})
@@ -2263,7 +2403,7 @@ async def dashboard(user: dict = Depends(get_current_user)):
             }
             out["task_counts"] = task_counts
             
-        bal = await db.leave_balances.find_one({"employee_id": emp["id"]}, {"_id": 0}) if emp else None
+        bal = await monthly_leave_balance(emp["id"]) if emp else None
         available = 0
         if bal:
             available = (bal["casual"] - bal["used_casual"]) + (bal["sick"] - bal["used_sick"])
@@ -2657,11 +2797,16 @@ async def chat_upload(file: UploadFile = File(...), user: dict = Depends(get_cur
         raise HTTPException(400,"File type not allowed")
     data=await file.read()
     if len(data)>10*1024*1024: raise HTTPException(400,"Max 10 MB")
-    name=uid()+ext; open(_os.path.join(CHAT_DIR,name),"wb").write(data)
+    name=uid()+ext; await db.chat_files.insert_one({"name": name, "data": data, "filename": file.filename, "size": len(data)})
     kind="image" if ext in {".jpg",".jpeg",".png",".webp",".gif"} else "file"
     return {"url":f"/api/chat/file/{name}","name":file.filename,"type":kind}
 @api.get("/chat/file/{name}")
 async def chat_file(name: str):
+    doc=await db.chat_files.find_one({"name": _os.path.basename(name)}, {"_id":0,"data":1})
+    if doc:
+        import mimetypes as _mt
+        from fastapi.responses import Response as _Resp
+        return _Resp(content=bytes(doc["data"]), media_type=_mt.guess_type(name)[0] or "application/octet-stream")
     f=_os.path.join(CHAT_DIR,_os.path.basename(name))
     if not _os.path.exists(f): raise HTTPException(404,"Not found")
     return _FR(f)

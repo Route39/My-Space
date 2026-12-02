@@ -30,7 +30,7 @@ export default function LeaveDecisionPopup() {
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 text-center animate-in fade-in zoom-in-95 duration-200">
         {ok ? <CheckCircle2 className="w-14 h-14 mx-auto text-emerald-600" /> : <XCircle className="w-14 h-14 mx-auto text-red-500" />}
         <h3 className="mt-3 text-lg font-bold text-slate-800">{l.postponed && l.status === "Approved" ? "Leave Postponed" : `Leave ${l.status}`}</h3>{l.postponed && l.postponed_from && <p className="text-xs text-amber-700 mt-1">Moved from {dateStr(l.postponed_from)}</p>}
-        <p className="mt-1 text-sm text-slate-600">{l.leave_type} · {l.category}<br />{dateStr(l.from_date)}{l.to_date && l.to_date !== l.from_date ? ` → ${dateStr(l.to_date)}` : ""}</p>
+        <p className="mt-1 text-sm text-slate-600">{l.category === "Permission" ? "Permission" : <>{l.leave_type} · {l.category}</>}<br />{dateStr(l.from_date)}{l.to_date && l.to_date !== l.from_date ? ` → ${dateStr(l.to_date)}` : ""}</p>
         {l.decided_by && <p className="mt-2 text-xs text-slate-500">{l.status} by <b>{l.decided_by}</b></p>}
         {l.decision_reason && <p className="mt-3 text-sm bg-slate-50 border border-slate-200 rounded-lg p-2 text-slate-700 italic">Reason: {l.decision_reason}</p>}
         <Button onClick={close} className={`mt-5 w-full rounded-xl ${ok ? "bg-emerald-600 hover:bg-emerald-700" : "bg-red-600 hover:bg-red-700"}`}>OK</Button>

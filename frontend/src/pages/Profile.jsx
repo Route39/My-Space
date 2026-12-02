@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { LogOut, Mail, Phone, Building2, Calendar, MapPin, Pencil, Trash2, FileText, ShieldCheck } from "lucide-react";
+import { LogOut, Mail, Phone, Building2, Calendar, MapPin, Pencil, Trash2, KeyRound, FileText, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, StatusBadge } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -16,6 +16,7 @@ export default function Profile() {
   const roleLabel = { admin: "Admin", admin_staff: "Admin + Staff", team_leader: "Team Leader", staff: "Staff" }[user.role];
   const [showEdit, setShowEdit] = useState(false);
   const [showDelete, setShowDelete] = useState(false);
+  const [showPwd, setShowPwd] = useState(false);
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -62,6 +63,9 @@ export default function Profile() {
         <Button onClick={() => { logout(); navigate("/login"); }} variant="outline" className="rounded-xl border-red-200 text-red-600 hover:bg-red-50" data-testid="profile-logout">
           <LogOut className="w-4 h-4 mr-2" /> Logout
         </Button>
+        <Button onClick={() => setShowPwd(true)} variant="outline" className="rounded-xl border-slate-200 text-slate-600 hover:bg-slate-50" data-testid="profile-change-password">
+          <KeyRound className="w-4 h-4 mr-2" /> Change Password
+        </Button>
         <Button onClick={() => setShowDelete(true)} variant="outline" className="rounded-xl border-red-200 text-red-600 hover:bg-red-50" data-testid="profile-delete-account">
           <Trash2 className="w-4 h-4 mr-2" /> Delete My Account
         </Button>
@@ -72,6 +76,8 @@ export default function Profile() {
           <FileText className="w-4 h-4 mr-2" /> Terms and Conditions
         </Button>
       </div>
+
+      {showPwd && <ChangePasswordModal onClose={() => setShowPwd(false)} />}
 
       {showDelete && (
         <DeleteAccountModal
@@ -98,6 +104,58 @@ export default function Profile() {
 const Info = ({ icon: Icon, text }) => (
   <div className="flex items-center gap-2 text-slate-600"><Icon className="w-4 h-4 text-slate-400" /> {text || "—"}</div>
 );
+
+function ChangePasswordModal({ onClose }) {
+  const [f, setF] = useState({ current: "", next: "", confirm: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const cls = "w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors";
+
+  const onSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    if (f.next.length < 6) return setError("New password must be at least 6 characters");
+    if (f.next !== f.confirm) return setError("New passwords do not match");
+    setBusy(true);
+    try {
+      await api.post("/auth/change-password", { current_password: f.current, new_password: f.next });
+      toast.success("Password changed successfully");
+      onClose();
+      return;
+    } catch (err) {
+      setError(err.response?.data?.detail || "Could not change password");
+    }
+    setBusy(false);
+  };
+
+  const field = (key, label, ac) => (
+    <div>
+      <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">{label}</label>
+      <input required type="password" autoComplete={ac} value={f[key]} onChange={(e) => setF({ ...f, [key]: e.target.value })} className={cls} />
+    </div>
+  );
+
+  return (
+    <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+      <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl my-8">
+        <div className="p-6 border-b border-slate-100 flex items-center justify-between">
+          <h2 className="font-heading text-lg font-bold">Change Password</h2>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600">&times;</button>
+        </div>
+        <form onSubmit={onSubmit} className="p-6 space-y-4">
+          {field("current", "Current Password", "current-password")}
+          {field("next", "New Password", "new-password")}
+          {field("confirm", "Confirm New Password", "new-password")}
+          {error && <p className="text-sm text-red-600 bg-red-50 rounded-xl px-3 py-2">{error}</p>}
+          <div className="pt-2 flex justify-end gap-3">
+            <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>
+            <Button type="submit" disabled={busy}>{busy ? "Saving..." : "Update Password"}</Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
 
 function DeleteAccountModal({ onClose, onDeleted }) {
   const [password, setPassword] = useState("");

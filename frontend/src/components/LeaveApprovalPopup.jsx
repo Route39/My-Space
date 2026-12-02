@@ -197,14 +197,14 @@ export default function LeaveApprovalPopup() {
             </p>
             {l.reason && <p className="text-xs text-slate-600 mb-3 italic">"{l.reason}"</p>}
             <textarea data-nodrag rows={2} value={reasons[l.id] || ""} onChange={(e) => setReasons((r) => ({ ...r, [l.id]: e.target.value }))} onPointerDown={(e) => e.stopPropagation()} placeholder="Reason (optional)" className="w-full mb-2 text-xs p-2 rounded-lg border border-slate-200 bg-white select-text cursor-text focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-none" />
-            <div className="flex gap-2" data-nodrag>
-              <Button size="sm" onClick={() => act(l.id, "approve")} className="flex-1 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs">
+            <div className="grid grid-cols-3 gap-1.5" data-nodrag>
+              <Button size="sm" onClick={() => act(l.id, "approve")} className="w-full min-w-0 px-1 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs">
                 <Check className="w-3.5 h-3.5 mr-1" /> Approve
               </Button>
-              <Button size="sm" variant="outline" onClick={() => act(l.id, "reject")} className="flex-1 h-8 rounded-lg border-red-200 text-red-600 hover:bg-red-50 text-xs">
+              <Button size="sm" variant="outline" onClick={() => act(l.id, "reject")} className="w-full min-w-0 px-1 h-8 rounded-lg border-red-200 text-red-600 hover:bg-red-50 text-xs">
                 <X className="w-3.5 h-3.5 mr-1" /> Reject
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setPp((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="flex-1 h-8 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">
+              <Button size="sm" variant="outline" onClick={() => setPp((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="w-full min-w-0 px-1 h-8 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">
                 <CalendarClock className="w-3.5 h-3.5 mr-1" /> Postpone
               </Button>
             </div>

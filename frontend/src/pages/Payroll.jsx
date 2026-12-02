@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useEffect, useRef, useState } from "react";
 import JSZip from "jszip";
 import PayslipEdit from "@/pages/PayslipEdit";
@@ -39,19 +40,28 @@ export default function Payroll() {
   const approved = rows.filter((r) => r.status === "Approved");
   const drafts = rows.filter((r) => r.status === "Draft");
   const [bulk, setBulk] = useState(null);
+  const [ask, setAsk] = useState(null);
+  const askConfirm = (msg) => new Promise((res) => setAsk({ msg, res }));
+  const closeAsk = (v) => { ask?.res(v); setAsk(null); };
   const zipRef = useRef(null);
   const approveAll = async () => {
     if (!drafts.length) return toast.info("No Draft payslips");
-    if (!window.confirm(`Approve ${drafts.length} Draft payslips?`)) return;
+    if (!(await askConfirm(`Approve ${drafts.length} Draft payslips?`))) return;
     for (const r of drafts) await api.put(`/payroll/${r.id}/status`, { status: "Approved" });
     toast.success(`${drafts.length} payslips approved`); load();
   };
   const unpaid = rows.filter((r) => r.status !== "Paid");
   const paidAll = async () => {
     if (!unpaid.length) return toast.info("All payslips are already Paid");
-    if (!window.confirm(`Mark ${unpaid.length} payslips as Paid?`)) return;
+    if (!(await askConfirm(`Mark ${unpaid.length} payslips as Paid?`))) return;
     for (const r of unpaid) await api.put(`/payroll/${r.id}/status`, { status: "Paid" });
     toast.success(`${unpaid.length} payslips marked Paid`); load();
+  };
+  const unapproveAll = async () => {
+    if (!approved.length) return toast.info("No Approved payslips");
+    if (!(await askConfirm(`Move ${approved.length} Approved payslips back to Draft?`))) return;
+    for (const r of approved) await api.put(`/payroll/${r.id}/status`, { status: "Draft" });
+    toast.success(`${approved.length} payslips moved to Draft`); load();
   };
   const downloadAll = () => {
     if (!approved.length) return toast.info("No Approved payslips");
@@ -77,12 +87,20 @@ export default function Payroll() {
         <div className="flex flex-wrap gap-2 w-full md:w-auto">
           <Input type="month" value={month} onChange={(e) => setMonth(e.target.value)} data-testid="payroll-month" className="rounded-xl w-full sm:w-40 bg-white" />
           <Button onClick={approveAll} variant="outline" className="rounded-xl h-10"><CheckCheck className="w-4 h-4 mr-1" /> Approve All</Button>
+          <Button onClick={unapproveAll} variant="outline" className="rounded-xl h-10 text-red-600 border-red-200 hover:bg-red-50">Unapprove All</Button>
           <Button onClick={paidAll} variant="outline" className="rounded-xl h-10"><CheckCheck className="w-4 h-4 mr-1" /> Paid All</Button>
           <Button onClick={downloadAll} disabled={!!bulk} className="rounded-xl bg-slate-900 hover:bg-slate-800 h-10"><Download className="w-4 h-4 mr-1" /> {bulk ? `Preparing ${bulk.i + 1}/${bulk.ids.length}...` : `Download All (${approved.length})`}</Button>
           <Button onClick={generate} disabled={busy} data-testid="generate-payroll" className="rounded-xl bg-emerald-600 hover:bg-emerald-700 h-10"><RefreshCw className={`w-4 h-4 mr-1 ${busy ? "animate-spin" : ""}`} /> Generate</Button>
         </div>
       </div>
 
+      <Dialog open={!!ask} onOpenChange={(v) => { if (!v) closeAsk(false); }}>
+        <DialogContent className="rounded-2xl">
+          <DialogHeader><DialogTitle>Please confirm</DialogTitle></DialogHeader>
+          <p className="text-sm text-slate-600">{ask?.msg}</p>
+          <DialogFooter><Button variant="outline" className="rounded-xl" onClick={() => closeAsk(false)}>Cancel</Button><Button className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => closeAsk(true)}>Confirm</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
       {bulk && <div style={{ position: "fixed", left: -10000, top: 0, width: 1000 }}><PayslipEdit key={bulk.ids[bulk.i]} pid={bulk.ids[bulk.i]} readOnly autoPdf onPdf={onBulkPdf} /></div>}
 
       <div className="grid sm:grid-cols-3 gap-4">

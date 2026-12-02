@@ -41,6 +41,9 @@ function StaffLeave() {
   const [data, setData] = useState({ balance: null, leaves: [] });
   const [approvedLeaves, setApprovedLeaves] = useState([]);
   const [open, setOpen] = useState(false);
+  const [permUse, setPermUse] = useState({ used: 0, limit: 3 });
+  const loadPermUse = () => api.get("/leaves/permission-usage").then((r) => setPermUse(r.data)).catch(() => {});
+  useEffect(() => { loadPermUse(); }, []);
   const [form, setForm] = useState({ leave_type: "Casual Leave", from_date: "", to_date: "", reason: "", category: "Full Day", half_day_type: "1st Half", permission_hours: "0", permission_minutes: "0", permission_from: "", permission_to: "" });
   const [busy, setBusy] = useState(false);
   const toMin = (t) => { const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(t || ""); return m ? +m[1] * 60 + +m[2] : null; };
@@ -62,12 +65,18 @@ function StaffLeave() {
   };
   useEffect(() => { load(); }, []);
 
-  const submit = async () => {
+  const [permWarn, setPermWarn] = useState(false);
+  const [permOk, setPermOk] = useState(false);
+  useEffect(() => { if (form.category !== "Permission") { setPermOk(false); setPermWarn(false); } else if (permUse.used >= permUse.limit && !permOk) setPermWarn(true); }, [form.category]);
+  const submit = async (confirmed = false) => {
+    if (!confirmed && !permOk && form.category === "Permission" && permUse.used >= permUse.limit) { setPermWarn(true); return; }
+    setPermWarn(false);
     setBusy(true);
     try {
       const payload = { ...form };
       if (payload.category !== "Full Day") payload.to_date = payload.from_date;
       await api.post("/leaves", payload);
+      loadPermUse();
       toast.success("Leave applied");
       setOpen(false);
       setForm({ leave_type: "Casual Leave", from_date: "", to_date: "", reason: "", category: "Full Day", half_day_type: "1st Half", permission_hours: "0", permission_minutes: "0", permission_from: "", permission_to: "" });
@@ -114,16 +123,16 @@ function StaffLeave() {
                     <SelectContent>
                       <SelectItem value="Full Day">Full Day</SelectItem>
                       <SelectItem value="Half Day">Half Day</SelectItem>
-                      <SelectItem value="Permission">Permission</SelectItem>
+                      <SelectItem value="Permission">{permUse.used >= permUse.limit ? `Permission` : `Permission (${permUse.limit - permUse.used} of ${permUse.limit} left)`}</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
-                <div><Label>Leave type</Label>
+                {form.category !== "Permission" && (<div><Label>Leave type</Label>
                   <Select value={form.leave_type} onValueChange={(v) => setForm({ ...form, leave_type: v })}>
                     <SelectTrigger className="rounded-xl mt-1" data-testid="leave-type"><SelectValue /></SelectTrigger>
                     <SelectContent>{TYPES.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent>
                   </Select>
-                </div>
+                </div>)}
               </div>
 
               {form.category === "Full Day" ? (
@@ -166,7 +175,8 @@ function StaffLeave() {
               <div><Label>Reason</Label><Textarea className="rounded-xl mt-1" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} /></div>
             </div>
             <DialogFooter>
-              <Button data-testid="leave-submit" onClick={submit} disabled={busy || !form.from_date || (form.category === "Permission" && !(+form.permission_hours || +form.permission_minutes)) || (form.category === "Full Day" && !form.to_date)} className="rounded-xl bg-emerald-600 hover:bg-emerald-700">{busy ? "Applying…" : "Apply"}</Button>
+              {permWarn && (<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 rounded-2xl p-4"><div className="bg-white rounded-2xl p-6 max-w-sm shadow-xl"><h3 className="font-semibold text-lg mb-2">Permission limit reached</h3><p className="text-sm text-slate-600 mb-5">You have already taken {permUse.limit} permissions this month. If you apply this permission, it will be marked as <b>Half Day</b>.</p><div className="flex justify-end gap-2"><Button variant="outline" className="rounded-xl" onClick={() => { setPermWarn(false); setForm((f) => ({ ...f, category: "Full Day" })); }}>Cancel</Button><Button className="rounded-xl bg-amber-600 hover:bg-amber-700" onClick={() => { setPermOk(true); setPermWarn(false); }}>Accept</Button></div></div></div>)}
+              <Button data-testid="leave-submit" onClick={() => submit()} disabled={busy || !form.from_date || (form.category === "Permission" && !(+form.permission_hours || +form.permission_minutes)) || (form.category === "Full Day" && !form.to_date)} className="rounded-xl bg-emerald-600 hover:bg-emerald-700">{busy ? "Applying…" : "Apply"}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

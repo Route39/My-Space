@@ -10,7 +10,6 @@ const LEFT = [["designation", "Designation"], ["department", "Department"], /* [
 const RIGHT = [/* ["pan_number", "PAN No."], */ ["bank_name", "Bank Name"], ["bank_account", "Bank A/c No."], ["ifsc", "IFSC"], ["location", "Location"]];
 const EMP_KEYS = [...LEFT, ...RIGHT].map(([k]) => k).concat(["pf_number", "esi_number"]);
 const AMT_KEYS = ["deduction", "extra_duty", "pf", "esi", "advance", "leave_balance"];
-const DAY_BASE = 30;     // extra duty (Sunday) day-rate = salary / 30
 const AUTO_RATE = 500;   // incentive per auto
 const r2 = (v) => Math.round(v * 100) / 100;
 const n = (v) => Number(v) || 0;
@@ -72,13 +71,12 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
   const present = manual ? n(p.present_days) : n(p.auto_present_days ?? p.present_days) + n(p.paid_leave_days);
   const woff = manual ? n(p.weekly_off) : sundays;
   const extraDim = (() => { const m = String(p.month || ""); if (!/^\d{4}-\d{2}/.test(m)) return 0; return Math.max(0, new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate() - 30); })();
-  const d31 = manual ? 0 : n(p.extra_day_count);
-  const wd31 = !manual && extraDim > 0 && new Date(Date.UTC(+yy, +mm - 1, 31)).getUTCDay() !== 0 ? 1 : 0;
-  const lopDays = Math.max(0, (wd - wd31) - (Math.max(0, present - extraDays) - d31));
-  const lop = r2((n(p.salary) / 30) * lopDays);
-  const extraDayPay = r2((n(p.salary) / 30) * d31);
+  const d31 = 0; // 31-day month: 31st always paid
+  const lopDays = Math.max(0, wd - Math.max(0, present - extraDays));
+  const lop = r2((n(p.salary) / dim) * lopDays);
+  const extraDayPay = 0; // 31st-day pay removed
   const extraManual = !!p.extra_duty_manual;
-  const extraDuty = extraManual ? n(p.extra_duty) : r2((n(p.salary) / DAY_BASE) * extraDays);
+  const extraDuty = extraManual ? n(p.extra_duty) : r2((n(p.salary) / dim) * extraDays);
   const autos = Math.max(0, Math.floor(n(p.autos)));
   const autoInc = autos * AUTO_RATE;
   const incBase = 0; // manual incentive removed
@@ -213,7 +211,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
               <thead><tr className="bg-emerald-50 font-semibold"><td className="px-3 py-1.5">Description</td><td className="px-3 py-1.5 text-right">Amount (₹)</td></tr></thead>
               <tbody>
                 {row("Fixed Salary", amt("salary", false))}
-                {d31 > 0 && row("31st Day Pay", <span>{fmt(extraDayPay)}</span>)}
+                
                 {/* {row(`Overtime (${n(p.overtime_hours)}h)`, amt("overtime", false))} */}
                 {row("Extra Duty" /* `Extra Duty (${extraDays} Sundays)` */, edit
                   ? <span className="inline-flex items-center gap-1">{extraManual && <button onClick={() => setP({ ...p, extra_duty_manual: false })} className="text-[10px] text-emerald-700 underline">auto</button>}<input type="number" value={extraManual ? (p.extra_duty ?? 0) : extraDuty} onChange={(ev) => setP({ ...p, extra_duty: ev.target.value, extra_duty_manual: true })} className="w-24 sm:w-28 text-right bg-white border border-emerald-200 rounded px-1.5 py-0.5 text-xs" /></span>
