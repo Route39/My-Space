@@ -177,7 +177,7 @@ function StaffAttendance() {
                         </div>
                       )}
                     </td>
-                    <td className="px-3 py-3 text-slate-600">{timeStr(a.check_out)}<LocLink addr={a.check_out_address} lat={a.check_out_lat} lng={a.check_out_lng} /></td>
+                    <td className="px-3 py-3 text-slate-600"><div className="flex items-center gap-2">{timeStr(a.check_out)}{a.check_out_selfie_id && <SelfieThumb id={a.check_out_selfie_id} label="Check-out" />}</div><LocLink addr={a.check_out_address} lat={a.check_out_lat} lng={a.check_out_lng} /></td>
                     <td className="px-3 py-3 text-slate-600">{a.hours ? `${a.hours}h` : "—"}</td>
                     <td className="px-5 py-3"><StatusBadge status={a.status} /><ManualChangeNote rec={a} />{a.status_reason && <p className="text-[11px] text-slate-500 mt-1 max-w-[220px]">Reason: {a.status_reason}{a.status_reason_by ? " — " + a.status_reason_by : ""}</p>}</td>
                   </tr>
@@ -306,7 +306,7 @@ function AdminAttendance({ user }) {
                     </div>
                   </td>
                   <td className="px-3 py-3 text-slate-600"><div className="flex items-center gap-2">{timeStr(r.check_in)}{r.check_in_selfie_id && <SelfieThumb id={r.check_in_selfie_id} />}</div><LocLink addr={r.check_in_address} lat={r.check_in_lat} lng={r.check_in_lng} /></td>
-                  <td className="px-3 py-3 text-slate-600">{timeStr(r.check_out)}<LocLink addr={r.check_out_address} lat={r.check_out_lat} lng={r.check_out_lng} /></td>
+                  <td className="px-3 py-3 text-slate-600"><div className="flex items-center gap-2">{timeStr(r.check_out)}{r.check_out_selfie_id && <SelfieThumb id={r.check_out_selfie_id} label="Check-out" />}</div><LocLink addr={r.check_out_address} lat={r.check_out_lat} lng={r.check_out_lng} /></td>
                   <td className="px-3 py-3 text-slate-600">{r.hours ? `${r.hours}h` : "—"}</td>
                   <td className="px-3 py-3"><StatusBadge status={r.status} /><ManualChangeNote rec={r} />{(r.status_reason || r.status === "Half Day") && <p className="text-[11px] text-slate-500 mt-1 max-w-[260px] flex items-start gap-1"><span className="break-words whitespace-normal" title={r.status_reason || ""}>{r.status_reason ? "Reason: " + r.status_reason : "Add reason"}{r.status_reason_by ? " — " + r.status_reason_by : ""}</span><button type="button" title="Edit reason" onClick={(ev) => { ev.stopPropagation(); setHdReason(r.status_reason || ""); setHd({ empId: r.employee_id, name: r.name, status: r.status }); }} className="text-emerald-600 hover:text-emerald-800 shrink-0"><Pencil className="w-3 h-3" /></button></p>}</td>
                   {(user.role === "admin" || user.role === "admin_staff") && (

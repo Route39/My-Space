@@ -28,6 +28,7 @@ export default function Staff() {
   const [locs, setLocs] = useState([]);
   const [q, setQ] = useState("");
   const [locFilter, setLocFilter] = useState("all");
+  const [deptFilter, setDeptFilter] = useState("all");
   const [open, setOpen] = useState(false);
   const [drawer, setDrawer] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -57,7 +58,7 @@ export default function Staff() {
   };
 
   const locNames = locationOptions(locs, emps.map((e) => e.location));
-  const filtered = emps.filter((e) => [e.name, e.employee_code, e.department, e.designation, e.location].join(" ").toLowerCase().includes(q.trim().toLowerCase()) && (locFilter === "all" || (e.location || "").toLowerCase() === locFilter.toLowerCase()));
+  const filtered = emps.filter((e) => [e.name, e.employee_code, e.department, e.designation, e.location].join(" ").toLowerCase().includes(q.trim().toLowerCase()) && (locFilter === "all" || (e.location || "").toLowerCase() === locFilter.toLowerCase()) && (deptFilter === "all" || (e.department || "").toLowerCase() === deptFilter.toLowerCase()));
 
   return (
     <div className="space-y-6">
@@ -136,7 +137,14 @@ export default function Staff() {
             {locNames.map((l) => <SelectItem key={l} value={l}>{l}</SelectItem>)}
           </SelectContent>
         </Select>
-        {locFilter !== "all" && <button onClick={() => setLocFilter("all")} className="text-xs text-emerald-600 font-medium">Clear</button>}
+        <Select value={deptFilter} onValueChange={setDeptFilter}>
+          <SelectTrigger data-testid="staff-department-filter" className="rounded-xl h-10 w-full sm:w-48 bg-white"><SelectValue placeholder="All Departments" /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Departments</SelectItem>
+            {[...new Set([...depts.map((d) => d.name), ...emps.map((e) => e.department).filter(Boolean)])].map((d) => <SelectItem key={d} value={d}>{d}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        {(locFilter !== "all" || deptFilter !== "all") && <button onClick={() => { setLocFilter("all"); setDeptFilter("all"); }} className="text-xs text-emerald-600 font-medium">Clear</button>}
       </div>
 
       {filtered.length === 0 ? (

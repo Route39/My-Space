@@ -38,6 +38,7 @@ function Protected({ children, roles }) {
 
 import LeaveApprovalPopup from "@/components/LeaveApprovalPopup";
 import LeaveDecisionPopup from "@/components/LeaveDecisionPopup";
+import StillWorkingPrompt from "@/components/StillWorkingPrompt";
 
 function AppRoutes() {
   return (
@@ -66,6 +67,7 @@ function AppRoutes() {
       </Routes>
       <LeaveApprovalPopup />
       <LeaveDecisionPopup />
+      <StillWorkingPrompt />
     </>
   );
 }

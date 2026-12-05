@@ -58,7 +58,7 @@ function istStamp(ms) {
 
 async function drawStamp(video, info) {
   const W = 720;
-  const H = Math.round((W * video.videoHeight) / video.videoWidth);
+  const H = Math.round((W * (video.videoHeight || video.naturalHeight)) / (video.videoWidth || video.naturalWidth));
   const c = document.createElement("canvas");
   c.width = W; c.height = H + 180;
   const ctx = c.getContext("2d");
@@ -130,8 +130,8 @@ export default function SelfieCheckIn({ open, info, onClose, onCapture }) {
         if (cancelled) { st.getTracks().forEach((t) => t.stop()); return; }
         streamRef.current = st;
         if (videoRef.current) { videoRef.current.srcObject = st; await videoRef.current.play().catch(() => {}); }
-      } catch (_) {
-        setErr("Camera access is blocked. Allow camera permission for this site/app and try again.");
+      } catch (e) {
+        setErr(`Live camera could not open (${window.isSecureContext ? e.name : "page is not https"}). Allow camera permission, or use the button below.`);
       }
     })();
     return () => {
@@ -154,12 +154,29 @@ export default function SelfieCheckIn({ open, info, onClose, onCapture }) {
     }
   };
 
+  // Fallback when the live camera cannot open: use the phone's own camera app
+  const captureFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !info) return;
+    setBusy(true);
+    const src = URL.createObjectURL(file);
+    try {
+      const img = await loadImg(src);
+      if (!img) { setErr("Could not read the photo. Please take it again."); return; }
+      await onCapture(await drawStamp(img, info));
+    } finally {
+      URL.revokeObjectURL(src);
+      setBusy(false);
+    }
+  };
+
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-[100] bg-black/90 flex items-center justify-center p-4">
       <div className="w-full max-w-md">
         <div className="flex items-center justify-between text-white mb-3">
-          <p className="font-heading font-semibold">Take a selfie to check in</p>
+          <p className="font-heading font-semibold">Take a selfie to check {info?.mode === "out" ? "out" : "in"}</p>
           <button onClick={onClose} disabled={busy} className="p-2 rounded-full hover:bg-white/10"><X className="w-5 h-5" /></button>
         </div>
         {err ? (
@@ -168,9 +185,17 @@ export default function SelfieCheckIn({ open, info, onClose, onCapture }) {
           <video ref={videoRef} playsInline muted autoPlay className="w-full rounded-2xl bg-black" style={{ transform: "scaleX(-1)" }} />
         )}
         <p className="text-xs text-slate-300 mt-2 truncate">📍 {info?.address || "Locating…"}</p>
-        <button onClick={capture} disabled={busy || !!err}
+        {err && (
+          <label className="mt-4 w-full py-4 rounded-2xl bg-emerald-500 text-white font-heading font-semibold text-lg flex items-center justify-center gap-2 cursor-pointer">
+            <Camera className="w-5 h-5" /> {busy ? "Please wait…" : "Open Front Camera"}
+            <input type="file" accept="image/*" capture="user" className="hidden" disabled={busy} onChange={captureFile} />
+          </label>
+        )}
+        <button style={err ? { display: "none" } : undefined} onClick={capture} disabled={busy || !!err}
           className="mt-4 w-full py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-600 text-white font-heading font-semibold text-lg flex items-center justify-center gap-2 disabled:opacity-60">
-          <Camera className="w-5 h-5" /> {busy ? "Checking in…" : "Capture & Check In"}
+          <Camera className="w-5 h-5" /> {info?.mode === "out"
+            ? (busy ? "Checking out…" : "Capture & Check Out")
+            : (busy ? "Checking in…" : "Capture & Check In")}
         </button>
       </div>
     </div>,

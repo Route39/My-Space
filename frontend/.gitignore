@@ -21,3 +21,34 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+ios/App/Pods/
+ios/App/build/
+
+# Capacitor generated files (recreated by `npx cap sync`)
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/app/src/main/res/xml/config.xml
+android/capacitor-cordova-android-plugins/
+ios/App/App/public/
+ios/App/App/capacitor.config.json
+ios/App/App/config.xml
+
+# Android / iOS local and IDE files
+android/.idea/
+android/captures/
+android/.cxx/
+android/*.iml
+ios/App/DerivedData/
+**/xcuserdata/
+
+# Signing keys 
+*.jks
+*.keystore
+
+ios/

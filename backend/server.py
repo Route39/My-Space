@@ -915,9 +915,50 @@ async def update_shift(shift_id: str, body: ShiftIn, user: dict = Depends(requir
 
 
 # ---------------- employees ----------------
-async def next_emp_code(org_id: str) -> str:
+def phone_key(phone: str) -> str:
+    """Normalise a mobile number (last 10 digits) so the same person always matches."""
+    digits = re.sub(r"\D", "", phone or "")
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+async def remember_emp_code(org_id: str, phone: str, code: str):
+    """Remember which employee code belonged to this mobile number (called on delete)."""
+    key = phone_key(phone)
+    if not key or not code:
+        return
+    await db.employee_code_registry.update_one(
+        {"org_id": org_id, "phone_key": key},
+        {"$set": {"employee_code": code, "updated_at": now_utc().isoformat()},
+         "$setOnInsert": {"id": uid()}},
+        upsert=True,
+    )
+
+
+async def next_emp_code(org_id: str, phone: str = "") -> str:
+    # 1) Rejoining staff (same mobile number) get their old employee code back
+    key = phone_key(phone)
+    if key:
+        reg = await db.employee_code_registry.find_one(
+            {"org_id": org_id, "phone_key": key}, {"_id": 0})
+        if reg and reg.get("employee_code"):
+            in_use = await db.employees.find_one(
+                {"org_id": org_id, "employee_code": reg["employee_code"]}, {"_id": 0, "id": 1})
+            if not in_use:
+                return reg["employee_code"]
+
+    # 2) Brand-new staff: same numbering as before, but never reuse a code that is
+    #    active or reserved for a deleted staff member
     count = await db.employees.count_documents({"org_id": org_id})
-    return f"EMP{1001 + count}"
+    candidate = 1001 + count
+    used = []
+    async for e in db.employees.find({"org_id": org_id}, {"_id": 0, "employee_code": 1}):
+        used.append(e.get("employee_code") or "")
+    async for r in db.employee_code_registry.find({"org_id": org_id}, {"_id": 0, "employee_code": 1}):
+        used.append(r.get("employee_code") or "")
+    nums = [int(c[3:]) for c in used if c.startswith("EMP") and c[3:].isdigit()]
+    if nums:
+        candidate = max(candidate, max(nums) + 1)
+    return f"EMP{candidate}"
 
 
 @api.get("/employees")
@@ -953,7 +994,7 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
             raise HTTPException(status_code=400, detail="Phone number already in use")
     emp_id = uid()
     user_id = uid()
-    code = await next_emp_code(user["org_id"])
+    code = await next_emp_code(user["org_id"], body.phone)
     emp = {
         "id": emp_id, "org_id": user["org_id"], "user_id": user_id,
         "employee_code": code, "name": body.name, "email": email,
@@ -1023,6 +1064,7 @@ async def delete_employee(emp_id: str, user: dict = Depends(require_roles("admin
     if not existing:
         raise HTTPException(status_code=404, detail="Not found")
         
+    await remember_emp_code(user["org_id"], existing.get("phone"), existing.get("employee_code"))
     await db.employees.delete_one({"id": emp_id})
     await db.users.delete_one({"employee_id_ref": emp_id})
     await db.attendance.delete_many({"employee_id": emp_id})
@@ -1121,6 +1163,7 @@ async def delete_my_account(body: DeleteAccountIn, user: dict = Depends(get_curr
     emp = await get_employee_for_user(user)
     if emp:
         emp_id = emp["id"]
+        await remember_emp_code(user["org_id"], emp.get("phone"), emp.get("employee_code"))
         # Same data removed when an admin deletes a staff member
         await db.employees.delete_one({"id": emp_id})
         await db.attendance.delete_many({"employee_id": emp_id})
@@ -1355,6 +1398,265 @@ async def auto_checkout_penalty(att: dict) -> dict:
     return {}
 
 
+OPS_PROMPT_HOUR = 19        # 7:00 PM IST "Still Working?" prompt (Operations only)
+OPS_ANSWER_MINUTES = 30     # time allowed to answer before the normal auto checkout applies
+OPS_MAX_OPEN_HOURS = 24     # safety net: answered Yes but never checked out
+
+
+def ops_prompt_time(ci_dt: datetime) -> Optional[datetime]:
+    """7 PM IST on the check-in day. None if they checked in after 7 PM."""
+    ci = ci_dt.astimezone(IST)
+    prompt = ci.replace(hour=OPS_PROMPT_HOUR, minute=0, second=0, microsecond=0)
+    return prompt if ci < prompt else None
+
+
+def ops_close_time(att: dict, limit: datetime, is_ops: bool) -> datetime:
+    """Moment after which an open record is auto closed. The recorded check-out time stays `limit`."""
+    if not is_ops:
+        return limit
+    ci_dt = datetime.fromisoformat(att["check_in"])
+    if att.get("still_working"):
+        return max(limit, ci_dt + timedelta(hours=OPS_MAX_OPEN_HOURS))
+    prompt = ops_prompt_time(ci_dt)
+    return max(limit, prompt + timedelta(minutes=OPS_ANSWER_MINUTES)) if prompt else limit
+
+
+class StillWorkingIn(BaseModel):
+    answer: str  # "yes" or "no"
+
+
+async def ops_pending_prompt(user: dict) -> Optional[dict]:
+    """The open attendance record that needs a "Still Working?" answer, else None."""
+    emp = await get_employee_for_user(user)
+    if not emp or (emp.get("department") or "").strip().lower() != "operations":
+        return None
+    rows = await db.attendance.find({"employee_id": emp["id"], "check_out": None, "check_in": {"$ne": None}},
+                                    {"_id": 0}).sort("date", -1).to_list(1)
+    if not rows or rows[0].get("still_working_answer"):
+        return None
+    att = rows[0]
+    shift = await db.shifts.find_one({"id": emp.get("shift_id")}, {"_id": 0}) if emp.get("shift_id") else None
+    ci_dt = datetime.fromisoformat(att["check_in"])
+    prompt = ops_prompt_time(ci_dt)
+    limit = ci_dt + timedelta(hours=shift_auto_hours(shift))
+    if not prompt or not (prompt <= now_ist() < ops_close_time(att, limit, True)):
+        return None
+    return att
+
+
+@api.get("/attendance/still-working")
+async def still_working_status(user: dict = Depends(get_current_user)):
+    return {"show": bool(await ops_pending_prompt(user))}
+
+
+@api.post("/attendance/still-working")
+async def still_working_answer(body: StillWorkingIn, user: dict = Depends(get_current_user)):
+    if body.answer not in ("yes", "no"):
+        raise HTTPException(status_code=400, detail="Invalid answer")
+    att = await ops_pending_prompt(user)
+    if not att:
+        raise HTTPException(status_code=400, detail="This reminder has expired")
+    await db.attendance.update_one({"id": att["id"], "check_out": None},
+                                   {"$set": {"still_working_answer": body.answer, "still_working": body.answer == "yes"}})
+    return {"ok": True}
+
+
+# ---------------- Operations 7 PM reminder: iPhone web push + Android reminder app ----------------
+class PushSubIn(BaseModel):
+    subscription: dict
+
+
+@api.get("/push/public-key")
+async def push_public_key(user: dict = Depends(get_current_user)):
+    return {"key": os.environ.get("VAPID_PUBLIC_KEY", "")}
+
+
+@api.post("/push/subscribe")
+async def push_subscribe(body: PushSubIn, user: dict = Depends(get_current_user)):
+    endpoint = str(body.subscription.get("endpoint") or "")
+    if not endpoint.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Invalid subscription")
+    await db.push_subscriptions.update_one(
+        {"endpoint": endpoint},
+        {"$set": {"endpoint": endpoint, "user_id": user["id"], "subscription": body.subscription}}, upsert=True)
+    return {"ok": True}
+
+
+async def send_still_working_pushes():
+    private_key = os.environ.get("VAPID_PRIVATE_KEY")
+    if not private_key:
+        return
+    import asyncio
+    import json
+    from pywebpush import webpush, WebPushException
+    now = now_ist()
+    rows = await db.attendance.find({"date": today_str(), "check_out": None, "check_in": {"$ne": None},
+                                     "still_working_answer": None, "still_working_push_sent": None}).to_list(5000)
+    for r in rows:
+        prompt = ops_prompt_time(datetime.fromisoformat(r["check_in"]))
+        if not prompt or now < prompt:
+            continue
+        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        if not emp or (emp.get("department") or "").strip().lower() != "operations":
+            continue
+        u = await db.users.find_one({"employee_id_ref": emp["id"]}) or await db.users.find_one({"id": emp.get("user_id")})
+        subs = await db.push_subscriptions.find({"user_id": u["id"]}).to_list(20) if u else []
+        if not subs:
+            continue
+        # claim the record first so the same reminder is never sent twice
+        claim = await db.attendance.update_one({"id": r["id"], "still_working_push_sent": None},
+                                               {"$set": {"still_working_push_sent": True}})
+        if not claim.modified_count:
+            continue
+        for sub in subs:
+            try:
+                await asyncio.to_thread(
+                    webpush, sub["subscription"],
+                    data=json.dumps({"title": "Still Working?", "body": "Tap to answer Yes or No"}),
+                    vapid_private_key=private_key,
+                    vapid_claims={"sub": os.environ.get("VAPID_SUBJECT", "mailto:admin@example.com")},
+                    ttl=3600, headers={"Urgency": "high"}, timeout=10)
+            except WebPushException as e:
+                if e.response is not None and e.response.status_code in (404, 410):
+                    await db.push_subscriptions.delete_one({"endpoint": sub["endpoint"]})
+                else:
+                    logging.error(f"Still-working push failed: {e}")
+            except Exception as e:
+                logging.error(f"Still-working push failed: {e}")
+
+
+async def still_working_push_loop():
+    import asyncio
+    while True:
+        try:
+            await send_still_working_pushes()
+        except Exception as e:
+            logging.error(f"Error in send_still_working_pushes: {e}")
+        await asyncio.sleep(30)
+
+
+# The Android reminder app gets its own key: the login token expires after 7 days.
+# This key only works on the two /reminder/still-working endpoints.
+def reminder_hash(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+@api.post("/reminder/device")
+async def register_reminder_device(user: dict = Depends(get_current_user)):
+    emp = await get_employee_for_user(user)
+    if not emp or (emp.get("department") or "").strip().lower() != "operations":
+        raise HTTPException(status_code=403, detail="This reminder is only for the Operations department")
+    import secrets
+    token = secrets.token_urlsafe(32)
+    full = await db.users.find_one({"id": user["id"]})
+    await db.reminder_devices.insert_one({"token_hash": reminder_hash(token), "user_id": user["id"],
+                                          "password_hash": full.get("password_hash")})
+    return {"device_token": token}
+
+
+async def reminder_user(request: Request) -> dict:
+    token = request.headers.get("X-Reminder-Token", "")
+    dev = await db.reminder_devices.find_one({"token_hash": reminder_hash(token)}) if token else None
+    u = await db.users.find_one({"id": dev["user_id"]}, {"_id": 0}) if dev else None
+    # deleted account or changed password -> the phone must log in again
+    if not u or u.get("password_hash") != dev.get("password_hash"):
+        raise HTTPException(status_code=401, detail="Please log in again")
+    return u
+
+
+@api.get("/reminder/still-working")
+async def reminder_status(user: dict = Depends(reminder_user)):
+    return {"show": bool(await ops_pending_prompt(user))}
+
+
+@api.post("/reminder/still-working")
+async def reminder_answer(body: StillWorkingIn, user: dict = Depends(reminder_user)):
+    return await still_working_answer(body, user)
+
+
+# ---------------- Operations 7 PM native overlay (Android app, Firebase data push) ----------------
+class FcmRegisterIn(BaseModel):
+    token: str
+
+
+@api.post("/fcm/register")
+async def fcm_register(body: FcmRegisterIn, user: dict = Depends(get_current_user)):
+    emp = await get_employee_for_user(user)
+    if not emp or (emp.get("department") or "").strip().lower() != "operations":
+        raise HTTPException(status_code=403, detail="This reminder is only for the Operations department")
+    import secrets
+    device_token = secrets.token_urlsafe(32)
+    full = await db.users.find_one({"id": user["id"]})
+    await db.reminder_devices.delete_many({"fcm_token": body.token})  # one row per phone
+    await db.reminder_devices.insert_one({"token_hash": reminder_hash(device_token), "user_id": user["id"],
+                                          "password_hash": full.get("password_hash"), "fcm_token": body.token})
+    return {"device_token": device_token}
+
+
+_fcm_app = None
+
+
+def get_fcm_app():
+    global _fcm_app
+    if _fcm_app is None:
+        raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+        if not raw:
+            return None
+        import json
+        import firebase_admin
+        from firebase_admin import credentials
+        _fcm_app = firebase_admin.initialize_app(credentials.Certificate(json.loads(raw)))
+    return _fcm_app
+
+
+async def send_still_working_fcm():
+    app_ = get_fcm_app()
+    if not app_:
+        return
+    import asyncio
+    from firebase_admin import messaging
+    now = now_ist()
+    rows = await db.attendance.find({"date": today_str(), "check_out": None, "check_in": {"$ne": None},
+                                     "still_working_answer": None, "still_working_fcm_sent": None}).to_list(5000)
+    for r in rows:
+        prompt = ops_prompt_time(datetime.fromisoformat(r["check_in"]))
+        if not prompt or now < prompt:
+            continue
+        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        if not emp or (emp.get("department") or "").strip().lower() != "operations":
+            continue
+        u = await db.users.find_one({"employee_id_ref": emp["id"]}) or await db.users.find_one({"id": emp.get("user_id")})
+        devs = await db.reminder_devices.find({"user_id": u["id"], "fcm_token": {"$exists": True}}).to_list(20) if u else []
+        if not devs:
+            continue
+        # claim the record first so the same push is never sent twice
+        claim = await db.attendance.update_one({"id": r["id"], "still_working_fcm_sent": None},
+                                               {"$set": {"still_working_fcm_sent": True}})
+        if not claim.modified_count:
+            continue
+        for d in devs:
+            msg = messaging.Message(
+                token=d["fcm_token"], data={"type": "still_working"},
+                android=messaging.AndroidConfig(priority="high", ttl=timedelta(minutes=OPS_ANSWER_MINUTES)))
+            try:
+                await asyncio.to_thread(messaging.send, msg, app=app_)
+            except messaging.UnregisteredError:
+                await db.reminder_devices.delete_one({"fcm_token": d["fcm_token"]})
+            except Exception as e:
+                logging.error(f"Still-working FCM failed: {e}")
+
+
+async def still_working_fcm_loop():
+    import asyncio
+    while True:
+        try:
+            await send_still_working_fcm()
+        except Exception as e:
+            logging.error(f"Error in send_still_working_fcm: {e}")
+        await asyncio.sleep(30)
+
+
 @api.post("/attendance/checkout")
 async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_current_user)):
     emp = await get_employee_for_user(user)
@@ -1380,14 +1682,25 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
     limit = ci_dt + timedelta(hours=shift_auto_hours(shift))
     now = now_ist()
     update = {}
-    if (emp.get("department") or "").strip().lower() == "operations" and (body is None or body.lat is None or body.lng is None):
-        raise HTTPException(status_code=400, detail="Location is required to check out. Turn on GPS and try again.")
+    is_ops = (emp.get("department") or "").strip().lower() == "operations"
+    if is_ops:
+        if body is None or body.lat is None or body.lng is None:
+            raise HTTPException(status_code=400, detail="Location is required to check out. Turn on GPS and try again.")
+        if not body.selfie or not body.selfie.startswith("data:image"):
+            raise HTTPException(status_code=400, detail="Selfie is required to check out.")
+        if len(body.selfie) > 3_000_000:
+            raise HTTPException(status_code=400, detail="Photo is too large. Please retake.")
     if body and body.lat is not None and body.lng is not None:
         update.update(check_out_lat=body.lat, check_out_lng=body.lng, check_out_address=await addr_from_latlng(body.lat, body.lng))
-    if now >= limit:  # forgot to checkout earlier -> cap at 10 hrs
+    if not is_ops and now >= ops_close_time(att, limit, is_ops):  # forgot to checkout earlier -> cap (not for Operations)
         now = limit
         update["auto_checkout"] = True
         update.update(await auto_checkout_penalty(att))
+
+    if is_ops:
+        selfie_id = uid()
+        await db.selfies.insert_one({"id": selfie_id, "image": body.selfie})
+        update["check_out_selfie_id"] = selfie_id
 
     co = now.isoformat()
     hrs = hours_between(att["check_in"], co)
@@ -1410,11 +1723,13 @@ async def auto_fix_missing_checkouts(emp_id: Optional[str] = None, org_id: Optio
         records = await db.attendance.find(query).sort("date", 1).to_list(5000)
         shift_cache: dict = {}
         emp_shift: dict = {}
+        emp_ops: dict = {}
         for r in records:
             eid = r["employee_id"]
             if eid not in emp_shift:
-                emp = await db.employees.find_one({"id": eid}, {"_id": 0, "shift_id": 1})
+                emp = await db.employees.find_one({"id": eid}, {"_id": 0, "shift_id": 1, "department": 1})
                 emp_shift[eid] = (emp or {}).get("shift_id")
+                emp_ops[eid] = ((emp or {}).get("department") or "").strip().lower() == "operations"
             sid = emp_shift[eid]
             if sid and sid not in shift_cache:
                 shift_cache[sid] = await db.shifts.find_one({"id": sid}, {"_id": 0})
@@ -1422,7 +1737,7 @@ async def auto_fix_missing_checkouts(emp_id: Optional[str] = None, org_id: Optio
 
             ci_dt = datetime.fromisoformat(r["check_in"])
             co_dt = ci_dt + timedelta(hours=shift_auto_hours(shift))
-            if now >= co_dt:
+            if not emp_ops[eid] and now >= ops_close_time(r, co_dt, emp_ops[eid]):  # Operations: never auto checked out
                 co = co_dt.isoformat()
                 hrs = hours_between(r["check_in"], co)
                 upd = {"check_out": co, "hours": hrs, "auto_checkout": True}
@@ -1525,6 +1840,7 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
             "check_in_lat": a.get("check_in_lat") if a else None, "check_in_lng": a.get("check_in_lng") if a else None,
             "check_out_lat": a.get("check_out_lat") if a else None, "check_out_lng": a.get("check_out_lng") if a else None,
             "check_in_selfie_id": a.get("check_in_selfie_id") if a else None,
+            "check_out_selfie_id": a.get("check_out_selfie_id") if a else None,
         })
     _amap = {a["id"]: a for a in att}
     for r in rows:
@@ -1827,7 +2143,8 @@ async def checkin_stamp_info(lat: Optional[float] = None, lng: Optional[float] =
 
 @api.get("/attendance/selfie/{selfie_id}")
 async def get_attendance_selfie(selfie_id: str, user: dict = Depends(get_current_user)):
-    att = await db.attendance.find_one({"check_in_selfie_id": selfie_id, "org_id": user["org_id"]}, {"_id": 0, "employee_id": 1})
+    att = await db.attendance.find_one({"$or": [{"check_in_selfie_id": selfie_id}, {"check_out_selfie_id": selfie_id}],
+                                        "org_id": user["org_id"]}, {"_id": 0, "employee_id": 1})
     sd = await db.selfies.find_one({"id": selfie_id}, {"_id": 0, "image": 1})
     f = SELFIE_DIR / f"{selfie_id}.jpg"
     if not att or (not sd and not f.exists()):
@@ -3114,6 +3431,7 @@ INDEXES = {
     "notices": [["org_id"]],
     "activities": [["org_id"]],
     "attendance_audit_log": [["attendance_id", "changed_at"], ["org_id", "employee_id"]],
+    "employee_code_registry": [["org_id", "phone_key"]],
 }
 for _c in ["users", "employees", "attendance", "tasks", "myspace_items", "myspace_files", "payroll", "shifts",
            "leaves", "leave_balances", "chats", "chat_groups", "notifications", "announcements", "notices",
@@ -3144,8 +3462,12 @@ async def lifespan(app):
     await run_migrations()
     await ensure_indexes()
     app.state.auto_checkout_task = asyncio.create_task(auto_checkout_loop())
+    app.state.still_working_push_task = asyncio.create_task(still_working_push_loop())
+    app.state.still_working_fcm_task = asyncio.create_task(still_working_fcm_loop())
     yield
     app.state.auto_checkout_task.cancel()
+    app.state.still_working_push_task.cancel()
+    app.state.still_working_fcm_task.cancel()
     client.close()
 
 app.router.lifespan_context = lifespan

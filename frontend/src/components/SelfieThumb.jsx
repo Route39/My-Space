@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Camera, X } from "lucide-react";
 import api from "@/lib/api";
 
-export default function SelfieThumb({ id }) {
+export default function SelfieThumb({ id, label = "Check-in" }) {
   const [img, setImg] = useState(null);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -25,7 +25,7 @@ export default function SelfieThumb({ id }) {
 
   return (
     <>
-      <button onClick={show} title="View check-in selfie"
+      <button onClick={show} title={`View ${label.toLowerCase()} selfie`}
         className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-md px-1.5 py-0.5">
         <Camera className="w-3 h-3" /> Selfie
       </button>
@@ -34,7 +34,7 @@ export default function SelfieThumb({ id }) {
           <div className="relative max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
             <button onClick={() => setOpen(false)} className="absolute -top-10 right-0 text-white p-2"><X className="w-5 h-5" /></button>
             {loading ? <p className="text-white text-center">Loading…</p>
-              : img ? <img src={img} alt="Check-in selfie" className="w-full rounded-2xl" />
+              : img ? <img src={img} alt={`${label} selfie`} className="w-full rounded-2xl" />
               : <p className="text-white text-center">Photo not available</p>}
           </div>
         </div>,

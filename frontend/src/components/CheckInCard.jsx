@@ -116,8 +116,19 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
     api.get("/checkin/stamp-info").then(({ data }) => setIsOps(!!data?.is_ops)).catch(() => {});
   }, []);
 
-  // Operations team: GPS -> selfie with stamp -> auto check-in
-  const startOpsCheckIn = async () => {
+  // Ask the server again on every tap, so a department change applies without reloading the app
+  const refreshIsOps = async () => {
+    try {
+      const { data } = await api.get("/checkin/stamp-info");
+      setIsOps(!!data?.is_ops);
+      return !!data?.is_ops;
+    } catch (_) {
+      return isOps;
+    }
+  };
+
+  // Operations team: GPS -> selfie with stamp -> auto check-in / check-out
+  const startOpsSelfie = async (mode) => {
     setBusy(true);
     setGeoAlert(null);
     try {
@@ -126,9 +137,9 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
       const lat = pos.coords.latitude, lng = pos.coords.longitude;
       setStatusText("Opening camera…");
       const { data } = await api.get("/checkin/stamp-info", { params: { lat, lng } });
-      setSelfie({ ...data, lat, lng, accuracy: pos.coords.accuracy, skew: new Date(data.now).getTime() - Date.now() });
+      setSelfie({ ...data, mode, lat, lng, accuracy: pos.coords.accuracy, skew: new Date(data.now).getTime() - Date.now() });
     } catch (e) {
-      const msg = e.response?.data?.detail || e.message || "Could not start check-in";
+      const msg = e.response?.data?.detail || e.message || `Could not start check-${mode}`;
       setGeoAlert({ type: "gps_error", message: msg });
       toast.error(msg);
       setBusy(false);
@@ -138,21 +149,23 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
   const closeSelfie = () => { setSelfie(null); setBusy(false); setStatusText(""); };
   const submitSelfie = async (dataUrl) => {
     try {
-      const { lat, lng, accuracy } = selfie;
-      await api.post("/attendance/checkin", { lat, lng, accuracy, selfie: dataUrl });
-      toast.success("Checked in successfully");
+      const { lat, lng, accuracy, mode } = selfie;
+      await api.post(`/attendance/check${mode}`, { lat, lng, accuracy, selfie: dataUrl });
+      if (mode === "out") { setCelebrate(true); setTimeout(() => setCelebrate(false), 1200); }
+      toast.success(mode === "out" ? "Checked out. Have a good day!" : "Checked in successfully");
       onChange && onChange();
     } catch (e) {
       const m = e.response?.data?.detail;
-      if (m === "Already checked in") onChange && onChange();
-      toast.error(m || "Check-in failed");
+      if (m === "Already checked in" || m === "Already checked out") onChange && onChange();
+      toast.error(m || `Check-${mode} failed`);
     } finally {
       closeSelfie();
     }
   };
 
   const doCheckIn = async () => {
-    if (isOps) return startOpsCheckIn();
+    setBusy(true);
+    if (await refreshIsOps()) return startOpsSelfie("in");
     setBusy(true);
     setGeoAlert(null);
     let locError = null;
@@ -198,6 +211,7 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
   };
   const doCheckOut = async () => {
     setBusy(true);
+    if (await refreshIsOps()) return startOpsSelfie("out");
     try {
       let loc = {};
       if (isOps || new Date().getDay() !== 0) { try { const pos = await getPosition(); loc = { lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy }; } catch (_) { /* checkout without GPS */ } }
@@ -307,7 +321,7 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
         ) : checkedIn ? (
           <button onClick={doCheckOut} disabled={busy} data-testid="check-out-btn"
             className="w-full py-4 rounded-2xl bg-red-500 hover:bg-red-600 text-white font-heading font-semibold text-lg flex items-center justify-center gap-2 transition-colors disabled:opacity-60 active:scale-[.99]">
-            <LogOut className="w-5 h-5" /> Check Out
+            <LogOut className="w-5 h-5" /> {statusText || "Check Out"}
           </button>
         ) : (
           <button onClick={doCheckIn} disabled={busy} data-testid="check-in-btn"
