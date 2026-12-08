@@ -60,9 +60,9 @@ export function AuthProvider({ children }) {
     const slug = getTenantSlug();
     const { data } = await api.post("/auth/login", { username, password, tenant_slug: slug || undefined });
     localStorage.setItem("attendy_token", data.token);
-    setUser(data.user);
     const me = await api.get("/auth/me");
     setEmployee(me.data.employee);
+    setUser(data.user);
     return data.user;
   };
 

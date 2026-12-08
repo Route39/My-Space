@@ -32,6 +32,9 @@ export default function Staff() {
   const [open, setOpen] = useState(false);
   const [drawer, setDrawer] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [statusFilter, setStatusFilter] = useState("active");
+  const [actDlg, setActDlg] = useState(null);
+  const todayStr = () => new Date().toLocaleDateString("en-CA");
   const [form, setForm] = useState({ name: "", email: "", phone: "", password: "", department: "", designation: "", monthly_salary: "", shift_id: "", location: "", joining_date: "", role: "staff", work_mode: "Office" });
 
   const load = async () => {
@@ -57,13 +60,28 @@ export default function Staff() {
     setBusy(false);
   };
 
+  const openAct = (emp, mode) => { setDrawer(null); setActDlg({ emp, mode, date: todayStr(), reason: "" }); };
+  const doAct = async () => {
+    setBusy(true);
+    try {
+      const { emp, mode, date, reason } = actDlg;
+      if (mode === "rejoin") await api.put(`/employees/${emp.id}/rejoin`, { rejoin_date: date });
+      else await api.put(`/employees/${emp.id}/deactivate`, { relieving_date: date, reason });
+      toast.success(mode === "rejoin" ? (date <= todayStr() ? `${emp.name} rejoined` : `Rejoin scheduled for ${dateStr(date)}`) : `${emp.name} marked inactive`);
+      setActDlg(null); load();
+    } catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
+    setBusy(false);
+  };
+
   const locNames = locationOptions(locs, emps.map((e) => e.location));
-  const filtered = emps.filter((e) => [e.name, e.employee_code, e.department, e.designation, e.location].join(" ").toLowerCase().includes(q.trim().toLowerCase()) && (locFilter === "all" || (e.location || "").toLowerCase() === locFilter.toLowerCase()) && (deptFilter === "all" || (e.department || "").toLowerCase() === deptFilter.toLowerCase()));
+  const activeCount = emps.filter((e) => e.status !== "Inactive").length;
+  const inactiveCount = emps.length - activeCount;
+  const filtered = emps.filter((e) => (statusFilter === "all" || (statusFilter === "inactive" ? e.status === "Inactive" : e.status !== "Inactive")) && [e.name, e.employee_code, e.department, e.designation, e.location].join(" ").toLowerCase().includes(q.trim().toLowerCase()) && (locFilter === "all" || (e.location || "").toLowerCase() === locFilter.toLowerCase()) && (deptFilter === "all" || (e.department || "").toLowerCase() === deptFilter.toLowerCase()));
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">
-        <div><h1 className="font-heading text-3xl font-bold text-slate-900 tracking-tight md:hidden">Staff</h1><p className="text-slate-500">{filtered.length === emps.length ? `${emps.length} team members` : `${filtered.length} of ${emps.length} team members`}</p></div>
+        <div><h1 className="font-heading text-3xl font-bold text-slate-900 tracking-tight md:hidden">Staff</h1><p className="text-slate-500">{activeCount} team members{inactiveCount ? ` · ${inactiveCount} inactive` : ""}</p></div>
         <Dialog open={open} onOpenChange={setOpen}>
           <DialogTrigger asChild><Button data-testid="add-staff-btn" className="rounded-xl bg-emerald-600 hover:bg-emerald-700 h-10"><Plus className="w-4 h-4 mr-1" /> Add Staff</Button></DialogTrigger>
           <DialogContent className="rounded-2xl max-w-lg max-h-[90vh] overflow-y-auto" aria-describedby={undefined}>
@@ -144,6 +162,14 @@ export default function Staff() {
             {[...new Set([...depts.map((d) => d.name), ...emps.map((e) => e.department).filter(Boolean)])].map((d) => <SelectItem key={d} value={d}>{d}</SelectItem>)}
           </SelectContent>
         </Select>
+        <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <SelectTrigger className="rounded-xl h-10 w-full sm:w-40 bg-white"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="active">Active ({activeCount})</SelectItem>
+            <SelectItem value="inactive">Inactive ({inactiveCount})</SelectItem>
+            <SelectItem value="all">All Staff</SelectItem>
+          </SelectContent>
+        </Select>
         {(locFilter !== "all" || deptFilter !== "all") && <button onClick={() => { setLocFilter("all"); setDeptFilter("all"); }} className="text-xs text-emerald-600 font-medium">Clear</button>}
       </div>
 
@@ -153,7 +179,7 @@ export default function Staff() {
         <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filtered.map((e) => (
             <button key={e.id} data-testid={`staff-row-${e.employee_code}`} onClick={() => setDrawer(e)}
-              className="text-left rounded-2xl bg-white border border-slate-200 p-5 card-hover">
+              className={`text-left rounded-2xl bg-white border border-slate-200 p-5 card-hover ${e.status === "Inactive" ? "opacity-60" : ""}`}>
               <div className="flex items-start justify-between">
                 <div className="flex items-center gap-3">
                   <Avatar src={e.photo} name={e.name} size={44} />
@@ -162,7 +188,13 @@ export default function Staff() {
                     <p className="text-xs text-slate-400">{e.designation}</p>
                   </div>
                 </div>
-                <StatusBadge status={statusMap[e.id] || "Active"} />
+                {e.status === "Inactive" ? (
+                  <div className="text-right"><span className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-200 text-slate-600">Inactive</span>
+                    {e.rejoin_date && <p className="text-[10px] text-emerald-600 mt-1">Rejoins {dateStr(e.rejoin_date)}</p>}</div>
+                ) : (
+                  <div className="text-right"><StatusBadge status={statusMap[e.id] || "Active"} />
+                    {e.rejoined_on && <p className="text-[10px] text-slate-400 mt-1">Rejoined {dateStr(e.rejoined_on)}</p>}</div>
+                )}
               </div>
               <div className="flex items-center justify-between mt-4 text-xs text-slate-500">
                 <span className="px-2 py-1 rounded-lg bg-slate-50">{e.department}</span>
@@ -172,6 +204,27 @@ export default function Staff() {
           ))}
         </div>
       )}
+
+      <Dialog open={!!actDlg} onOpenChange={(o) => !o && setActDlg(null)}>
+        <DialogContent className="rounded-2xl max-w-sm" aria-describedby={undefined}>
+          <DialogHeader><DialogTitle className="font-heading">{actDlg?.mode === "rejoin" ? `Rejoin ${actDlg?.emp?.name}` : `Mark ${actDlg?.emp?.name} Inactive`}</DialogTitle></DialogHeader>
+          {actDlg && (
+            <div className="space-y-3">
+              <div><Label>{actDlg.mode === "rejoin" ? "Rejoin date" : "Relieving date"}</Label>
+                <Input type="date" className="rounded-xl mt-1" value={actDlg.date} onChange={(e) => setActDlg({ ...actDlg, date: e.target.value })} /></div>
+              {actDlg.mode === "deactivate" && (
+                <div><Label>Reason (optional)</Label>
+                  <Input className="rounded-xl mt-1" value={actDlg.reason} onChange={(e) => setActDlg({ ...actDlg, reason: e.target.value })} /></div>
+              )}
+              <p className="text-xs text-slate-500">{actDlg.mode === "rejoin"
+                ? "From this date they get check-in, payslip, chats, notices and announcements again."
+                : "They will lose check-in, payslip, chats, notices and announcements, and won't be counted as staff."}</p>
+            </div>
+          )}
+          <DialogFooter><Button onClick={doAct} disabled={busy || !actDlg?.date}
+            className={`rounded-xl ${actDlg?.mode === "rejoin" ? "bg-emerald-600 hover:bg-emerald-700" : "bg-red-600 hover:bg-red-700"}`}>{busy ? "Saving…" : "Confirm"}</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Sheet open={!!drawer} onOpenChange={(o) => !o && setDrawer(null)}>
         <SheetContent className="w-full sm:max-w-md overflow-y-auto" aria-describedby={undefined}>
@@ -192,6 +245,15 @@ export default function Staff() {
               <div className="grid grid-cols-2 gap-3">
                 <div className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-400">Monthly Salary</p><p className="font-heading text-lg font-bold text-slate-900">{money(drawer.monthly_salary)}</p></div>
                 <div className="rounded-xl bg-slate-50 p-4"><p className="text-xs text-slate-400">Employee ID</p><p className="font-heading text-lg font-bold text-slate-900">{drawer.employee_code}</p></div>
+              </div>
+              <div className="rounded-xl border border-slate-200 p-4 space-y-2">
+                <div className="flex items-center justify-between"><span className="text-sm font-medium text-slate-700">Employment status</span>
+                  <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${drawer.status === "Inactive" ? "bg-slate-200 text-slate-600" : "bg-emerald-50 text-emerald-700"}`}>{drawer.status === "Inactive" ? "Inactive" : "Active"}</span></div>
+                {drawer.status === "Inactive" && <p className="text-xs text-slate-500">Relieved {dateStr(drawer.relieving_date)}{drawer.inactive_reason ? ` · ${drawer.inactive_reason}` : ""}</p>}
+                {drawer.rejoin_date && <p className="text-xs text-emerald-600">{drawer.status === "Inactive" ? "Rejoin scheduled" : "Rejoined"} {dateStr(drawer.rejoin_date)}</p>}
+                {drawer.status === "Inactive"
+                  ? <Button onClick={() => openAct(drawer, "rejoin")} className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-700">Rejoin</Button>
+                  : <Button variant="outline" onClick={() => openAct(drawer, "deactivate")} className="w-full rounded-xl border-red-200 text-red-600 hover:bg-red-50">Mark Inactive</Button>}
               </div>
               <Button onClick={() => navigate(`/staff/${drawer.id}`)} className="w-full rounded-xl bg-slate-900 hover:bg-slate-800">View full profile <ArrowRight className="w-4 h-4 ml-2" /></Button>
             </div>

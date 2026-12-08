@@ -23,8 +23,19 @@ import PrivacyPolicy from "@/pages/PrivacyPolicy";
 import DeleteAccount from "@/pages/DeleteAccount";
 import TermsAndConditions from "@/pages/TermsAndConditions";
 
+const isInactiveStaff = (u, e) => !!u && !["admin", "super_admin"].includes(u.role) && e?.status === "Inactive";
+
+function InactiveBanner() {
+  const { employee } = useAuth();
+  return (
+    <div className="mb-4 rounded-xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-800">
+      <b>Your account is inactive</b>{employee?.relieving_date ? ` since ${employee.relieving_date}` : ""}. You can view your previous records, but no new updates or actions are available.
+    </div>
+  );
+}
+
 function Protected({ children, roles }) {
-  const { user, loading } = useAuth();
+  const { user, employee, loading } = useAuth();
   if (loading)
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA]">
@@ -33,7 +44,7 @@ function Protected({ children, roles }) {
     );
   if (!user) return <Navigate to="/login" replace />;
   if (roles && !roles.includes(user.role)) return <Navigate to="/" replace />;
-  return <Layout>{children}</Layout>;
+  return <Layout>{isInactiveStaff(user, employee) && <InactiveBanner />}{children}</Layout>;
 }
 
 import LeaveApprovalPopup from "@/components/LeaveApprovalPopup";
@@ -41,6 +52,8 @@ import LeaveDecisionPopup from "@/components/LeaveDecisionPopup";
 import StillWorkingPrompt from "@/components/StillWorkingPrompt";
 
 function AppRoutes() {
+  const { user, employee } = useAuth();
+  const inactive = isInactiveStaff(user, employee);
   return (
     <>
       <Routes>
@@ -65,9 +78,9 @@ function AppRoutes() {
         <Route path="/chat" element={<Protected><ChatPage /></Protected>} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-      <LeaveApprovalPopup />
-      <LeaveDecisionPopup />
-      <StillWorkingPrompt />
+      {!inactive && <LeaveApprovalPopup />}
+      {!inactive && <LeaveDecisionPopup />}
+      {!inactive && <StillWorkingPrompt />}
     </>
   );
 }

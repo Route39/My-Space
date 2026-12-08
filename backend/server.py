@@ -99,6 +99,7 @@ async def get_current_user(request: Request) -> dict:
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     user.pop("password_hash", None)
+    await ensure_emp_active(user, request.url.path, request.method)
     return user
 
 
@@ -313,6 +314,56 @@ async def get_employee_for_user(user: dict) -> Optional[dict]:
     if user.get("employee_id_ref"):
         return await db.employees.find_one({"id": user["employee_id_ref"]}, {"_id": 0})
     return await db.employees.find_one({"user_id": user["id"]}, {"_id": 0})
+
+
+INACTIVE_EXEMPT_ROLES = ("admin", "super_admin")
+# Inactive staff can still log in and view only these (their old payslips)
+INACTIVE_ALLOWED_PATHS = ("/api/auth/", "/api/payroll/me", "/api/payslip/")
+
+
+async def refresh_rejoins(org_id: Optional[str] = None):
+    """Auto-activate inactive staff whose rejoin date has arrived."""
+    q = {"status": "Inactive", "rejoin_date": {"$ne": None, "$lte": today_str()}}
+    if org_id:
+        q["org_id"] = org_id
+    async for e in db.employees.find(q, {"_id": 0, "id": 1, "rejoin_date": 1}):
+        await db.employees.update_one({"id": e["id"]}, {
+            "$set": {"status": "Active", "rejoined_on": e["rejoin_date"]},
+            "$push": {"status_history": {"action": "Rejoined", "date": e["rejoin_date"],
+                                         "by": "System", "at": now_utc().isoformat()}}})
+
+
+async def ensure_emp_active(user: dict, path: str = "", method: str = "GET"):
+    """Inactive staff: block everything (check-in, chat, notices, leave...) except old payslips."""
+    if user.get("role") in INACTIVE_EXEMPT_ROLES:
+        return
+    if path.startswith(INACTIVE_ALLOWED_PATHS) or method == "GET":
+        return  # view-only: can see previous records
+    emp = await get_employee_for_user(user)
+    if not emp or emp.get("status", "Active") != "Inactive":
+        return
+    rd = emp.get("rejoin_date")
+    if rd and rd <= today_str():
+        await refresh_rejoins(emp.get("org_id"))
+        return
+    raise HTTPException(status_code=403, detail="Your account is inactive. You can only view your previous records.")
+
+
+async def inactive_cutoff(user: dict) -> Optional[datetime]:
+    """Inactive staff: nothing created after this moment reaches them."""
+    if user.get("role") in INACTIVE_EXEMPT_ROLES:
+        return None
+    emp = await get_employee_for_user(user)
+    if not emp or emp.get("status") != "Inactive":
+        return None
+    try:
+        return datetime.fromisoformat(emp["inactive_at"])
+    except Exception:
+        return datetime.fromisoformat(f"{emp.get('relieving_date') or today_str()}T00:00:00").replace(tzinfo=IST)
+
+
+def _cut(c: Optional[datetime], ist: bool = False) -> Optional[str]:
+    return None if c is None else (c.astimezone(IST) if ist else c.astimezone(timezone.utc)).isoformat()
 
 
 AUTO_CHECKOUT_HOURS = 11  # default: auto checkout after 10 hrs from check-in
@@ -963,6 +1014,7 @@ async def next_emp_code(org_id: str, phone: str = "") -> str:
 
 @api.get("/employees")
 async def list_employees(user: dict = Depends(get_current_user)):
+    await refresh_rejoins(user.get("org_id"))
     if user["role"] == "staff":
         emp = await get_employee_for_user(user)
         return [emp] if emp else []
@@ -1057,6 +1109,61 @@ async def update_employee(emp_id: str, body: EmployeeIn, user: dict = Depends(re
         
     await db.users.update_one({"employee_id_ref": emp_id, "org_id": user["org_id"]}, {"$set": user_upd})
     return await db.employees.find_one({"id": emp_id, "org_id": user["org_id"]}, {"_id": 0})
+
+class DeactivateIn(BaseModel):
+    relieving_date: str = ""
+    reason: str = ""
+
+
+class RejoinIn(BaseModel):
+    rejoin_date: str
+
+
+def _valid_date(d: str):
+    try:
+        date.fromisoformat(d)
+    except Exception:
+        raise HTTPException(400, "Invalid date (use YYYY-MM-DD)")
+
+
+@api.put("/employees/{emp_id}/deactivate")
+async def deactivate_employee(emp_id: str, body: DeactivateIn, user: dict = Depends(require_roles("admin"))):
+    emp = await db.employees.find_one({"id": emp_id, "org_id": user["org_id"]}, {"_id": 0})
+    if not emp:
+        raise HTTPException(404, "Not found")
+    if emp.get("status") == "Inactive":
+        raise HTTPException(400, "Staff is already inactive")
+    if user.get("employee_id_ref") == emp_id:
+        raise HTTPException(400, "You cannot deactivate yourself")
+    rd = body.relieving_date or today_str()
+    _valid_date(rd)
+    await db.employees.update_one({"id": emp_id}, {
+        "$set": {"status": "Inactive", "relieving_date": rd, "inactive_reason": body.reason,
+                 "rejoin_date": None, "inactive_at": now_utc().isoformat()},
+        "$push": {"status_history": {"action": "Inactive", "date": rd, "reason": body.reason,
+                                     "by": user.get("name"), "at": now_utc().isoformat()}}})
+    return await db.employees.find_one({"id": emp_id}, {"_id": 0})
+
+
+@api.put("/employees/{emp_id}/rejoin")
+async def rejoin_employee(emp_id: str, body: RejoinIn, user: dict = Depends(require_roles("admin"))):
+    emp = await db.employees.find_one({"id": emp_id, "org_id": user["org_id"]}, {"_id": 0})
+    if not emp:
+        raise HTTPException(404, "Not found")
+    if emp.get("status") != "Inactive":
+        raise HTTPException(400, "Staff is already active")
+    _valid_date(body.rejoin_date)
+    hist = {"date": body.rejoin_date, "by": user.get("name"), "at": now_utc().isoformat()}
+    if body.rejoin_date <= today_str():
+        await db.employees.update_one({"id": emp_id}, {
+            "$set": {"status": "Active", "rejoin_date": body.rejoin_date, "rejoined_on": body.rejoin_date},
+            "$push": {"status_history": {"action": "Rejoined", **hist}}})
+    else:
+        await db.employees.update_one({"id": emp_id}, {
+            "$set": {"rejoin_date": body.rejoin_date},
+            "$push": {"status_history": {"action": "Rejoin scheduled", **hist}}})
+    return await db.employees.find_one({"id": emp_id}, {"_id": 0})
+
 
 @api.delete("/employees/{emp_id}")
 async def delete_employee(emp_id: str, user: dict = Depends(require_roles("admin"))):
@@ -1800,7 +1907,7 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
     await auto_fix_missing_checkouts(org_id=user["org_id"])
     
     d = date or today_str()
-    emps = await list_employees(user)
+    emps = [e for e in await list_employees(user) if e.get("status") != "Inactive"]
     if department and department != "all":
         emps = [e for e in emps if e.get("department") == department]
     if location and location != "all":
@@ -2356,6 +2463,9 @@ async def list_tasks(user: dict = Depends(get_current_user)):
     if user["role"] == "staff":
         emp = await get_employee_for_user(user)
         q = {"org_id": user["org_id"], "assignee_id": emp["id"] if emp else "none"}
+        c = _cut(await inactive_cutoff(user))
+        if c:
+            q["created_at"] = {"$lt": c}
     elif user["role"] == "team_leader":
         emps = await list_employees(user)
         ids = [e["id"] for e in emps]
@@ -2484,6 +2594,7 @@ def month_working_days(month: str) -> int:
 
 @api.post("/payroll/generate")
 async def generate_payroll(month: str, user: dict = Depends(require_roles("admin"))):
+    await refresh_rejoins(user.get("org_id"))
     emps = await db.employees.find({"org_id": user["org_id"], "status": "Active"}, {"_id": 0}).to_list(500)
     wd = month_working_days(month)
     extra_dim = max(0, calendar.monthrange(int(month[:4]), int(month[5:7]))[1] - 30)
@@ -2629,6 +2740,8 @@ async def my_payslips(user: dict = Depends(get_current_user)):
     if not emp:
         return []
     rows = await db.payroll.find({"employee_id": emp["id"], "status": {"$in": ["Approved", "Paid"]}}, {"_id": 0}).sort("month", -1).to_list(50)
+    if user.get("role") not in INACTIVE_EXEMPT_ROLES and emp.get("status") == "Inactive":
+        rows = [r for r in rows if r["month"] < (emp.get("relieving_date") or "9999-99")[:7]]
     return rows
 
 
@@ -2660,7 +2773,11 @@ async def get_payslip(pid: str, user: dict = Depends(get_current_user)):
 @api.get("/notifications")
 async def list_notifications(user: dict = Depends(get_current_user)):
     await process_due_reminders(user)
-    rows = await db.notifications.find({"user_id": user["id"]}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    q = {"user_id": user["id"]}
+    c = _cut(await inactive_cutoff(user))
+    if c:
+        q["created_at"] = {"$lt": c}
+    rows = await db.notifications.find(q, {"_id": 0}).sort("created_at", -1).to_list(50)
     return rows
 
 
@@ -2979,6 +3096,9 @@ async def myspace_get_file(fid: str, user: dict = Depends(get_current_user)):
 async def get_announcements(user: dict = Depends(get_current_user)):
     now = now_ist()
     items = await db.announcements.find({"org_id": user["org_id"]}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    c = _cut(await inactive_cutoff(user), ist=True)
+    if c:
+        items = [i for i in items if (i.get("created_at") or "") < c]
     
     active = []
     for item in items:
@@ -3063,6 +3183,9 @@ async def get_active_notices(user: dict = Depends(get_current_user)):
         {"org_id": user["org_id"]},
         {"_id": 0}
     ).sort("created_at", -1).to_list(50)
+    c = _cut(await inactive_cutoff(user), ist=True)
+    if c:
+        notices = [n for n in notices if (n.get("created_at") or "") < c]
     
     active = []
     for n in notices:
@@ -3181,9 +3304,11 @@ async def get_chat_groups(user: dict = Depends(get_current_user)):
         "members": user["id"]
     }, {"_id": 0}).sort("created_at", -1).to_list(100)
     gids = [g["id"] for g in groups]
+    _c = _cut(await inactive_cutoff(user), ist=True)
+    _cq = {"created_at": {"$lt": _c}} if _c else {}
     last = {}
     async for r in db.chats.aggregate([
-        {"$match": {"org_id": user["org_id"], "recipient_id": {"$in": gids}, "deleted_for": {"$ne": user["id"]}}},
+        {"$match": {"org_id": user["org_id"], "recipient_id": {"$in": gids}, "deleted_for": {"$ne": user["id"]}, **_cq}},
         {"$group": {"_id": "$recipient_id", "last": {"$max": "$created_at"}, "unread": {"$sum": {"$cond": [{"$and": [{"$ne": ["$sender_id", user["id"]]}, {"$not": [{"$in": [user["id"], {"$ifNull": ["$read_by", []]}]}]}]}, 1, 0]}}}},
     ]):
         last[r["_id"]] = r
@@ -3226,6 +3351,9 @@ async def get_chat_messages(recipient_id: str, user: dict = Depends(get_current_
                 {"sender_id": recipient_id, "recipient_id": user["id"]}
             ]
         }
+    c = _cut(await inactive_cutoff(user), ist=True)
+    if c:
+        query["created_at"] = {"$lt": c}
     msgs = await db.chats.find(query).sort("created_at", -1).limit(50).to_list(None)
     msgs.reverse()
     
@@ -3301,6 +3429,9 @@ async def get_unread_chat_count(user: dict = Depends(get_current_user)):
             {"recipient_id": {"$in": group_ids}}
         ]
     }
+    c = _cut(await inactive_cutoff(user), ist=True)
+    if c:
+        query["created_at"] = {"$lt": c}
     count = await db.chats.count_documents(query)
     latest_msg = await db.chats.find_one(query, sort=[("created_at", -1)])
     latest_time = latest_msg["created_at"] if latest_msg else None
@@ -3320,7 +3451,9 @@ async def chat_contacts(user: dict = Depends(get_current_user)):
     org_id = user["org_id"]
     contacts = []
     
-    emps = await db.employees.find({"org_id": org_id}, {"_id": 0}).to_list(500)
+    emps = await db.employees.find({"org_id": org_id, "status": {"$ne": "Inactive"}}, {"_id": 0}).to_list(500)
+    _c = _cut(await inactive_cutoff(user), ist=True)
+    _cq = {"created_at": {"$lt": _c}} if _c else {}
     
     # Pre-fetch users to get roles
     users = await db.users.find({"org_id": org_id}, {"id": 1, "role": 1, "name": 1, "_id": 0}).to_list(500)
@@ -3352,7 +3485,7 @@ async def chat_contacts(user: dict = Depends(get_current_user)):
             
     last = {}
     async for r in db.chats.aggregate([
-        {"$match": {"org_id": org_id, "deleted_for": {"$ne": user["id"]},
+        {"$match": {"org_id": org_id, "deleted_for": {"$ne": user["id"]}, **_cq,
                     "$or": [{"sender_id": user["id"]}, {"recipient_id": user["id"]}]}},
         {"$project": {"created_at": 1, "sender_id": 1, "read_by": 1, "other": {"$cond": [{"$eq": ["$sender_id", user["id"]]}, "$recipient_id", "$sender_id"]}}},
         {"$group": {"_id": "$other", "last": {"$max": "$created_at"}, "unread": {"$sum": {"$cond": [{"$and": [{"$ne": ["$sender_id", user["id"]]}, {"$not": [{"$in": [user["id"], {"$ifNull": ["$read_by", []]}]}]}]}, 1, 0]}}}},
