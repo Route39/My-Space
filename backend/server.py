@@ -1440,6 +1440,9 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
                                          "half_day_type": {"$regex": "1st|first", "$options": "i"}}, {"_id": 0, "id": 1})
     if hd_leave:
         shift = {**(shift or {}), "start_time": FIRST_HALF_LEAVE_START}
+    # Approved half-day leave today (1st or 2nd half) -> the day is Half Day
+    hd_any = await db.leaves.find_one({"employee_id": emp["id"], "status": "Approved", "from_date": today,
+                                       "half_day_type": {"$regex": "1st|first|2nd|second", "$options": "i"}}, {"_id": 0, "id": 1})
     ci = now_ist().isoformat()
     status = compute_status(ci, shift)
     
@@ -1464,19 +1467,26 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
             if (ci_dt.hour, ci_dt.minute) > (hh, mm):
                 status = "Half Day"
 
+    hd_reason = None
+    if hd_any and not is_week_off(today):
+        status = "Half Day"
+        hd_reason = {"status_reason": "Half-day leave", "status_reason_by": "System"}
+
     if existing:
         if existing.get("status") == "Leave":
             await release_leave_day(emp, today, user["org_id"])
-        new_status = status if existing.get("status") in ("Leave", "Week Off") else existing.get("status", status)
+        new_status = status if (hd_reason or existing.get("status") in ("Leave", "Week Off", "Permission")) else existing.get("status", status)
         upd = {"check_in": ci, "check_out": None, "hours": 0, "auto_checkout": False, "status": new_status, "late_checkin": late_checkin, **geo}
-        if new_status == "Half Day" and not existing.get("status_reason"):
+        if hd_reason:
+            upd.update(hd_reason)
+        elif new_status == "Half Day" and not existing.get("status_reason"):
             upd.update({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"})
         await db.attendance.update_one({"id": existing["id"]}, {"$set": upd})
         doc = await db.attendance.find_one({"id": existing["id"]}, {"_id": 0})
     else:
         doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
                "date": today, "check_in": ci, "check_out": None, "hours": 0, "status": status,
-               "late_checkin": late_checkin, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {})}
+               "late_checkin": late_checkin, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {}), **(hd_reason or {})}
         await db.attendance.insert_one(doc)
         doc.pop("_id", None)
     doc["late_count_month"] = late_count
@@ -1682,6 +1692,34 @@ async def reminder_answer(body: StillWorkingIn, user: dict = Depends(reminder_us
     return await still_working_answer(body, user)
 
 
+async def checkout_open_record(user: dict) -> Optional[dict]:
+    """Open (not checked out) attendance record from today or yesterday (night shift)."""
+    emp = await get_employee_for_user(user)
+    if not emp:
+        return None
+    yday = (now_ist() - timedelta(days=1)).date().isoformat()
+    rows = await db.attendance.find({"employee_id": emp["id"], "date": {"$in": [today_str(), yday]},
+                                     "check_out": None, "check_in": {"$ne": None}},
+                                    {"_id": 0}).sort("date", -1).to_list(1)
+    return rows[0] if rows else None
+
+
+@api.get("/reminder/checkout")
+async def reminder_checkout_status(user: dict = Depends(reminder_user)):
+    return {"show": bool(await checkout_open_record(user))}
+
+
+@api.post("/reminder/checkout/snooze")
+async def reminder_checkout_snooze(user: dict = Depends(reminder_user)):
+    att = await checkout_open_record(user)
+    if att:
+        now = now_ist()
+        await db.attendance.update_one({"id": att["id"]}, {"$set": {
+            "checkout_reminder_at": _ist_naive(now).isoformat(),
+            "checkout_remind_snooze_until": (now + timedelta(minutes=CHECKOUT_REMIND_EVERY_MIN)).isoformat()}})
+    return {"ok": True}
+
+
 # ---------------- Operations 7 PM native overlay (Android app, Firebase data push) ----------------
 class FcmRegisterIn(BaseModel):
     token: str
@@ -1690,8 +1728,8 @@ class FcmRegisterIn(BaseModel):
 @api.post("/fcm/register")
 async def fcm_register(body: FcmRegisterIn, user: dict = Depends(get_current_user)):
     emp = await get_employee_for_user(user)
-    if not emp or (emp.get("department") or "").strip().lower() != "operations":
-        raise HTTPException(status_code=403, detail="This reminder is only for the Operations department")
+    if not emp:
+        raise HTTPException(status_code=403, detail="No employee profile")
     import secrets
     device_token = secrets.token_urlsafe(32)
     full = await db.users.find_one({"id": user["id"]})
@@ -1764,6 +1802,141 @@ async def still_working_fcm_loop():
         await asyncio.sleep(30)
 
 
+# ---------------- Check-out reminder push (all staff, works when app is closed) ----------------
+CHECKOUT_REMIND_EVERY_MIN = 15
+
+
+def _ist_naive(dt):
+    from datetime import timezone as _tz
+    if dt.tzinfo:
+        dt = dt.astimezone(_tz(timedelta(hours=5, minutes=30)))
+    return dt.replace(tzinfo=None)
+
+
+async def send_checkout_reminders():
+    import asyncio
+    import json
+    vapid = os.environ.get("VAPID_PRIVATE_KEY")
+    app_ = get_fcm_app()
+    if not vapid and not app_:
+        return
+    now = _ist_naive(now_ist())
+    yday = (now - timedelta(days=1)).date().isoformat()
+    rows = await db.attendance.find({"date": {"$in": [today_str(), yday]}, "check_out": None,
+                                     "check_in": {"$ne": None}}).to_list(5000)
+    for r in rows:
+        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        if not emp or (emp.get("status") or "Active") != "Active" or not emp.get("shift_id"):
+            continue
+        shift = await db.shifts.find_one({"id": emp["shift_id"]}, {"_id": 0})
+        if not shift or not shift.get("end_time"):
+            continue
+        ci = _ist_naive(datetime.fromisoformat(r["check_in"]))
+        eh, em = map(int, shift["end_time"].split(":")[:2])
+        end = ci.replace(hour=eh, minute=em, second=0, microsecond=0)
+        if end <= ci:
+            end += timedelta(days=1)
+        last = r.get("checkout_reminder_at")
+        if now < end or (last and now < datetime.fromisoformat(last) + timedelta(minutes=CHECKOUT_REMIND_EVERY_MIN)):
+            continue
+        # claim first so the same reminder is never sent twice
+        claim = await db.attendance.update_one({"id": r["id"], "checkout_reminder_at": last},
+                                               {"$set": {"checkout_reminder_at": now.isoformat()}})
+        if not claim.modified_count:
+            continue
+        u = await db.users.find_one({"employee_id_ref": emp["id"]}) or await db.users.find_one({"id": emp.get("user_id")})
+        if not u:
+            continue
+        title, body = "Time to check out", "Your shift is over. Please check out in My-Space."
+        if vapid:
+            from pywebpush import webpush, WebPushException
+            for sub in await db.push_subscriptions.find({"user_id": u["id"]}).to_list(20):
+                try:
+                    await asyncio.to_thread(
+                        webpush, sub["subscription"], data=json.dumps({"title": title, "body": body}),
+                        vapid_private_key=vapid,
+                        vapid_claims={"sub": os.environ.get("VAPID_SUBJECT", "mailto:admin@example.com")},
+                        ttl=900, headers={"Urgency": "high"}, timeout=10)
+                except WebPushException as e:
+                    if e.response is not None and e.response.status_code in (404, 410):
+                        await db.push_subscriptions.delete_one({"endpoint": sub["endpoint"]})
+                    else:
+                        logging.error(f"Checkout reminder push failed: {e}")
+                except Exception as e:
+                    logging.error(f"Checkout reminder push failed: {e}")
+        if app_:
+            from firebase_admin import messaging
+            for d in await db.reminder_devices.find({"user_id": u["id"], "fcm_token": {"$exists": True}}).to_list(20):
+                msg = messaging.Message(
+                    token=d["fcm_token"], data={"type": "checkout_reminder", "title": title, "body": body},
+                    android=messaging.AndroidConfig(priority="high", ttl=timedelta(minutes=15)))
+                try:
+                    await asyncio.to_thread(messaging.send, msg, app=app_)
+                except messaging.UnregisteredError:
+                    await db.reminder_devices.delete_one({"fcm_token": d["fcm_token"]})
+                except Exception as e:
+                    logging.error(f"Checkout reminder FCM failed: {e}")
+
+
+async def checkout_reminder_loop():
+    import asyncio
+    while True:
+        try:
+            await send_checkout_reminders()
+        except Exception as e:
+            logging.error(f"Error in send_checkout_reminders: {e}")
+        await asyncio.sleep(60)
+
+
+CHECKOUT_REMIND_SNOOZE_MIN = 15
+
+
+async def checkout_reminder_due(user: dict) -> Optional[dict]:
+    """Open attendance (today or yesterday, for night shifts) once shift end has passed, unless snoozed."""
+    emp = await get_employee_for_user(user)
+    if not emp:
+        return None
+    now = now_ist()
+    yday = (now - timedelta(days=1)).date().isoformat()
+    rows = await db.attendance.find({"employee_id": emp["id"], "date": {"$in": [today_str(), yday]},
+                                     "check_in": {"$ne": None}, "check_out": None},
+                                    {"_id": 0}).sort("date", -1).to_list(1)
+    if not rows:
+        return None
+    att = rows[0]
+    shift = await db.shifts.find_one({"id": emp.get("shift_id")}, {"_id": 0}) if emp.get("shift_id") else None
+    end_str = (shift or {}).get("end_time") or "18:30"
+    try:
+        hh, mm = [int(x) for x in end_str.split(":")[:2]]
+    except Exception:
+        hh, mm = 18, 30
+    ci = datetime.fromisoformat(att["check_in"]).astimezone(IST)
+    end_dt = ci.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if end_dt <= ci:  # shift ends after midnight (e.g. 3 PM - 12 AM)
+        end_dt += timedelta(days=1)
+    if now < end_dt:
+        return None
+    snooze = att.get("checkout_remind_snooze_until")
+    if snooze and now < datetime.fromisoformat(snooze):
+        return None
+    return {"id": att["id"], "shift_end": end_str}
+
+
+@api.get("/attendance/checkout-reminder")
+async def checkout_reminder_status(user: dict = Depends(get_current_user)):
+    due = await checkout_reminder_due(user)
+    return {"show": bool(due), "shift_end": due["shift_end"] if due else None}
+
+
+@api.post("/attendance/checkout-reminder/snooze")
+async def checkout_reminder_snooze(user: dict = Depends(get_current_user)):
+    due = await checkout_reminder_due(user)
+    if due:
+        until = (now_ist() + timedelta(minutes=CHECKOUT_REMIND_SNOOZE_MIN)).isoformat()
+        await db.attendance.update_one({"id": due["id"]}, {"$set": {"checkout_remind_snooze_until": until}})
+    return {"ok": True}
+
+
 @api.post("/attendance/checkout")
 async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_current_user)):
     emp = await get_employee_for_user(user)
@@ -1803,6 +1976,9 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
         now = limit
         update["auto_checkout"] = True
         update.update(await auto_checkout_penalty(att))
+        if "check_out_lat" not in update and att.get("check_in_lat") is not None:
+            update.update(check_out_lat=att["check_in_lat"], check_out_lng=att.get("check_in_lng"),
+                          check_out_address=att.get("check_in_address"), check_out_location_auto=True)
 
     if is_ops:
         selfie_id = uid()
@@ -1844,14 +2020,58 @@ async def auto_fix_missing_checkouts(emp_id: Optional[str] = None, org_id: Optio
 
             ci_dt = datetime.fromisoformat(r["check_in"])
             co_dt = ci_dt + timedelta(hours=shift_auto_hours(shift))
+            # 2nd-half leave day -> auto checkout at 13:30, no forgot-checkout penalty
+            second_half = await db.leaves.find_one({"employee_id": eid, "status": "Approved", "from_date": r["date"],
+                                                    "half_day_type": {"$regex": "2nd|second", "$options": "i"}}, {"_id": 0, "id": 1})
+            if second_half:
+                half_end = ci_dt.replace(hour=13, minute=30, second=0, microsecond=0)
+                if half_end > ci_dt:
+                    co_dt = min(co_dt, half_end)
             if not emp_ops[eid] and now >= ops_close_time(r, co_dt, emp_ops[eid]):  # Operations: never auto checked out
                 co = co_dt.isoformat()
                 hrs = hours_between(r["check_in"], co)
                 upd = {"check_out": co, "hours": hrs, "auto_checkout": True}
-                upd.update(await auto_checkout_penalty(r))
+                if not second_half:
+                    upd.update(await auto_checkout_penalty(r))
+                if r.get("check_in_lat") is not None and r.get("check_out_lat") is None:
+                    upd.update(check_out_lat=r["check_in_lat"], check_out_lng=r.get("check_in_lng"),
+                               check_out_address=r.get("check_in_address"), check_out_location_auto=True)
                 await db.attendance.update_one({"id": r["id"]}, {"$set": upd})
     except Exception as e:
         logging.error(f"Error in auto_fix_missing_checkouts: {e}")
+
+
+PERMISSION_REMIND_MINUTES = 10
+
+
+async def permission_end_reminders():
+    now = now_ist()
+    rows = await db.leaves.find({"category": "Permission", "status": "Approved", "from_date": today_str(),
+                                 "permission_to": {"$nin": [None, ""]}, "end_reminder_sent": None}, {"_id": 0}).to_list(2000)
+    for lv in rows:
+        try:
+            hh, mm = parse_hm(lv["permission_to"])
+        except Exception:
+            continue
+        end = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if not (end - timedelta(minutes=PERMISSION_REMIND_MINUTES) <= now < end):
+            continue
+        claim = await db.leaves.update_one({"id": lv["id"], "end_reminder_sent": None}, {"$set": {"end_reminder_sent": True}})
+        if not claim.modified_count:
+            continue
+        u = await db.users.find_one({"employee_id_ref": lv["employee_id"]})
+        if u:
+            await create_notification(u["id"], "leave", f"Your permission ends at {lv['permission_to']}. Please be back on time.")
+
+
+async def permission_reminder_loop():
+    import asyncio
+    while True:
+        try:
+            await permission_end_reminders()
+        except Exception as e:
+            logging.error(f"Permission reminder failed: {e}")
+        await asyncio.sleep(60)
 
 
 async def auto_checkout_loop():
@@ -2230,7 +2450,7 @@ async def monthly_leave_balance(emp_id: str) -> dict:
     from datetime import timedelta
     ym = (now_utc() + timedelta(hours=5, minutes=30)).strftime("%Y-%m")
     used = 0
-    async for l in db.leaves.find({"employee_id": emp_id, "status": "Approved",
+    async for l in db.leaves.find({"employee_id": emp_id, "status": {"$in": ["Approved", "Pending"]},
                                    "leave_type": {"$in": ["Casual Leave", "Sick Leave"]},
                                    "from_date": {"$regex": f"^{ym}"}}, {"days": 1}):
         used += l.get("days") or 0
@@ -3597,6 +3817,8 @@ async def lifespan(app):
     app.state.auto_checkout_task = asyncio.create_task(auto_checkout_loop())
     app.state.still_working_push_task = asyncio.create_task(still_working_push_loop())
     app.state.still_working_fcm_task = asyncio.create_task(still_working_fcm_loop())
+    app.state.checkout_reminder_task = asyncio.create_task(checkout_reminder_loop())
+    app.state.permission_reminder_task = asyncio.create_task(permission_reminder_loop())
     yield
     app.state.auto_checkout_task.cancel()
     app.state.still_working_push_task.cancel()

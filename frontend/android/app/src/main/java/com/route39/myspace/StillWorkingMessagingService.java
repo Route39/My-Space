@@ -13,8 +13,11 @@ import com.google.firebase.messaging.RemoteMessage;
 public class StillWorkingMessagingService extends FirebaseMessagingService {
     @Override
     public void onMessageReceived(@NonNull RemoteMessage message) {
-        if ("still_working".equals(message.getData().get("type"))) {
-            ContextCompat.startForegroundService(this, new Intent(this, StillWorkingService.class));
+        String type = message.getData().get("type");
+        if ("still_working".equals(type) || "checkout_reminder".equals(type)) {
+            Intent i = new Intent(this, StillWorkingService.class);
+            i.putExtra("mode", type);
+            ContextCompat.startForegroundService(this, i);
         }
     }
 }

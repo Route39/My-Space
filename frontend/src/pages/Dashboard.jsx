@@ -424,7 +424,7 @@ function StaffHome({ data, today, shift, reload, navigate }) {
           <MiniProgress value={tc.completed} max={total} />
         </div>
         <div className="rounded-2xl bg-white border border-slate-200 p-5 flex items-center gap-4">
-          <ProgressRing value={data.leave_available} max={20} size={72} stroke={8} color="#8b5cf6">
+          <ProgressRing value={data.leave_available} max={5} size={72} stroke={8} color="#8b5cf6">
             <span className="font-heading text-lg font-bold text-slate-800">{data.leave_available}</span>
           </ProgressRing>
           <div className="flex-1">

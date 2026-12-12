@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import api from "@/lib/api";
+import { isAndroidApp, OpsOverlay } from "@/lib/opsOverlay";
 import { toast } from "sonner";
 import { Avatar } from "@/components/common";
 import {
@@ -172,6 +173,118 @@ function ReminderDaemon() {
     </div>
   );
 }
+let checkoutAudio = null;
+let checkoutTimer = null;
+let onCheckoutBlocked = null;
+// Chrome only allows sound after a user gesture: unlock the reminder audio on the first click/tap/key in the app
+function primeCheckoutAudio() {
+  try {
+    if (!checkoutAudio) checkoutAudio = new Audio("/ringtone/checkout_ta.m4a");
+    if (!checkoutAudio.paused) return;
+    checkoutAudio.muted = true;
+    const done = () => { checkoutAudio.pause(); checkoutAudio.currentTime = 0; checkoutAudio.muted = false; };
+    const pr = checkoutAudio.play();
+    if (pr && pr.then) pr.then(done).catch(done); else done();
+  } catch (_) { /* ignore */ }
+}
+if (typeof document !== "undefined") {
+  ["pointerdown", "touchstart", "keydown"].forEach((ev) =>
+    document.addEventListener(ev, primeCheckoutAudio, { once: true, capture: true }));
+}
+
+function playCheckoutFile() {
+  try {
+    if (!checkoutAudio) checkoutAudio = new Audio("/ringtone/checkout_ta.m4a");
+    checkoutAudio.currentTime = 0;
+    const pr = checkoutAudio.play();
+    if (pr && pr.then) pr.then(() => onCheckoutBlocked && onCheckoutBlocked(false))
+      .catch((e) => { console.warn("[checkout-reminder] audio blocked:", e && e.name); if (onCheckoutBlocked) onCheckoutBlocked(true); });
+  } catch (_) { /* ignore */ }
+}
+
+function speakCheckout() {
+  clearTimeout(checkoutTimer);
+  playCheckoutFile();
+}
+
+function CheckoutReminderDaemon() {
+  const navigate = useNavigate();
+  const [needTap, setNeedTap] = useState(false);
+  useEffect(() => { onCheckoutBlocked = setNeedTap; return () => { onCheckoutBlocked = null; }; }, []);
+  // browser blocked autoplay: play as soon as the user clicks/taps/types anywhere
+  useEffect(() => {
+    if (!needTap) return;
+    const retry = () => { setNeedTap(false); playCheckoutFile(); };
+    document.addEventListener("pointerdown", retry, { once: true, capture: true });
+    document.addEventListener("keydown", retry, { once: true, capture: true });
+    return () => {
+      document.removeEventListener("pointerdown", retry, true);
+      document.removeEventListener("keydown", retry, true);
+    };
+  }, [needTap]);
+  const { user } = useAuth();
+  const [rem, setRem] = useState(null);
+  const audioRef = useRef(null);
+  const stopSound = () => {
+    if (audioRef.current) { clearInterval(audioRef.current); audioRef.current = null; }
+    if (checkoutAudio) { checkoutAudio.pause(); checkoutAudio.currentTime = 0; }
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    clearTimeout(checkoutTimer);
+  };
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const { data } = await api.get("/attendance/checkout-reminder");
+        if (data?.show) {
+          setRem(data);
+          let nativeOn = false;
+          if (isAndroidApp()) { try { nativeOn = (await OpsOverlay.isActive()).active; } catch (_) { /* ignore */ } }
+          if (nativeOn) stopSound();
+          else if (!audioRef.current) { speakCheckout(); audioRef.current = setInterval(speakCheckout, 20000); }
+        } else { setRem(null); stopSound(); }
+      } catch (e) {}
+    };
+    load();
+    const t = setInterval(load, 60000);
+    return () => { clearInterval(t); stopSound(); };
+  }, []);
+  // Chrome blocks speech until the user interacts: speak on the first click/tap/key while the card is up
+  useEffect(() => {
+    if (!rem) return;
+    const unlockVoice = () => speakCheckout();
+    document.addEventListener("pointerdown", unlockVoice, { once: true });
+    document.addEventListener("keydown", unlockVoice, { once: true });
+    return () => {
+      document.removeEventListener("pointerdown", unlockVoice);
+      document.removeEventListener("keydown", unlockVoice);
+    };
+  }, [rem]);
+
+  const snooze = async () => { stopSound(); setRem(null); try { await api.post("/attendance/checkout-reminder/snooze"); } catch (e) {} };
+  const goCheckout = () => { stopSound(); setRem(null); navigate("/attendance"); };
+  if (!rem) return null;
+  return (
+    <div className="fixed top-4 left-3 right-3 md:left-auto md:right-6 md:w-full md:max-w-sm z-[110]">
+      <div className="bg-white rounded-2xl shadow-2xl border border-rose-100 p-5 relative overflow-hidden">
+        <div className="absolute top-0 left-0 w-1 h-full bg-rose-500 animate-pulse"></div>
+        <div className="flex items-start gap-3">
+          <div className="w-10 h-10 rounded-full bg-rose-100 flex items-center justify-center text-rose-600 shrink-0">
+            <Clock className="w-5 h-5 animate-bounce" />
+          </div>
+          <div>
+            <h3 className="font-heading font-bold text-slate-800 text-lg">Time to check out</h3>
+            <p className="text-sm text-slate-600 mt-0.5">Your shift ended at {formatTime12h(rem.shift_end)}. You are still checked in.</p>
+          </div>
+        </div>
+        <div className="flex gap-2 mt-4 pl-12">
+          <Button onClick={goCheckout} className="flex-1 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs h-9">Check Out</Button>
+          <Button onClick={snooze} variant="outline" className="flex-1 rounded-xl text-xs h-9 border-slate-200 text-slate-600">Snooze 15m</Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function formatTime12h(time24) {
   if (!time24) return "";
   const [h, m] = time24.split(":");
@@ -484,6 +597,7 @@ export default function Layout({ children }) {
         </div>
       )}
       <ReminderDaemon />
+      <CheckoutReminderDaemon />
       <NoticeDaemon />
     </div>
   );

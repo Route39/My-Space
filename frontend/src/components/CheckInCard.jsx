@@ -223,6 +223,22 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
     setBusy(false);
   };
 
+  // Check-out reminder: at shift end, sound + popup, repeats every 15 min until checked out
+  useEffect(() => {
+    if (!checkedIn || !shift?.end_time || !today?.check_in) return;
+    const [eh, em] = shift.end_time.split(":").map(Number);
+    const ci = new Date(today.check_in);
+    const end = new Date(ci); end.setHours(eh, em, 0, 0);
+    if (end <= ci) end.setDate(end.getDate() + 1);
+    const remind = () => {
+      try { new Audio("/ringtone/reminder.mp3").play().catch(() => {}); } catch (_) {}
+      // replaced by CheckoutReminderDaemon in Layout.jsx: toast.warning("Your shift is over. Please check out.", { duration: 60000, action: { label: "Check Out", onClick: () => doCheckOut() } });
+    };
+    let iv;
+    const first = setTimeout(() => { remind(); iv = setInterval(remind, 15 * 60 * 1000); }, Math.max(0, end - Date.now()));
+    return () => { clearTimeout(first); clearInterval(iv); };
+  }, [checkedIn, shift?.end_time, today?.check_in]);
+
   const ringMax = shiftH * 3600;
   const nowMs = Date.now() + skewMs;
   const rawSec = checkedIn ? (nowMs - new Date(today.check_in).getTime()) / 1000 : (done ? today.hours * 3600 : 0);

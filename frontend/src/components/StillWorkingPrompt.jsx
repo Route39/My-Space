@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Clock } from "lucide-react";
@@ -26,6 +27,25 @@ async function subscribePush() {
   await api.post("/push/subscribe", { subscription: sub.toJSON() });
 }
 
+// Alarm reminders need "display over other apps" (+ full-screen on Android 14+). Ask at most once a day.
+async function refreshOverlayPerm() {
+  try {
+    const last = Number(localStorage.getItem("alarm_perm_asked") || 0);
+    if (Date.now() - last < 24 * 60 * 60 * 1000) return;
+    const st = await OpsOverlay.getStatus();
+    const ask = (title, open) => {
+      localStorage.setItem("alarm_perm_asked", String(Date.now()));
+      toast(title, {
+        description: "Needed so the check-out alarm can show and snooze with the side buttons.",
+        duration: 15000,
+        action: { label: "Allow", onClick: () => open().catch(() => {}) },
+      });
+    };
+    if (!st.overlay) ask("Allow My-Space to display over other apps", () => OpsOverlay.requestOverlayPermission());
+    else if (st.fullScreen === false) ask("Allow full-screen alerts", () => OpsOverlay.requestFullScreenPermission());
+  } catch (_) { /* ignore */ }
+}
+
 export default function StillWorkingPrompt() {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -39,7 +59,6 @@ export default function StillWorkingPrompt() {
     if (!user?.id || !canUsePush()) return;
     let cleanup = () => {};
     api.get("/checkin/stamp-info").then(({ data }) => {
-      if (!data?.is_ops) return;
       if (Notification.permission === "granted") { subscribePush().catch(() => {}); return; }
       if (Notification.permission !== "default") return; // blocked: only the person can change it in iPhone Settings
       const ask = async () => {
@@ -60,8 +79,7 @@ export default function StillWorkingPrompt() {
     (async () => {
       try {
         const { data } = await api.get("/checkin/stamp-info");
-        if (!data?.is_ops) return;
-        opsRef.current = true;
+        opsRef.current = !!data?.is_ops;
         await setupOpsOverlay();
       } catch (_) { /* try again next launch */ }
     })();
@@ -76,7 +94,7 @@ export default function StillWorkingPrompt() {
         const { route } = await OpsOverlay.consumeLaunchRoute();
         if (route) navigate(route);
       } catch (_) { /* ignore */ }
-    //   if (opsRef.current) refreshOverlayPerm();
+      refreshOverlayPerm();
     };
     onVisible();
     document.addEventListener("visibilitychange", onVisible);

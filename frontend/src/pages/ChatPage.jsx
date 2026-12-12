@@ -25,6 +25,17 @@ export default function ChatPage() {
   const messagesEndRef = useRef(null);
   const lastMsgTimesRef = useRef({});
   const activeChatRef = useRef(activeChat);
+  const stickRef = useRef(true);
+  useEffect(() => {
+    const onScroll = (e) => {
+      const el = e.target;
+      if (!el?.contains || !messagesEndRef.current || !el.contains(messagesEndRef.current)) return;
+      stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    };
+    document.addEventListener("scroll", onScroll, true);
+    return () => document.removeEventListener("scroll", onScroll, true);
+  }, []);
+  useEffect(() => { stickRef.current = true; }, [activeChat]);
 
   useEffect(() => {
     activeChatRef.current = activeChat;
@@ -108,7 +119,7 @@ export default function ChatPage() {
   }, [activeChat]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (stickRef.current) messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
   const handleTextChange = (e) => {

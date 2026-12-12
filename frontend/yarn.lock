@@ -1180,6 +1180,11 @@
   dependencies:
     tslib "^2.1.0"
 
+"@capacitor/ios@^9.1.0":
+  version "9.1.1"
+  resolved "https://registry.yarnpkg.com/@capacitor/ios/-/ios-9.1.1.tgz#36cd97614f5663b155e5a9efcb6e29ea306401e4"
+  integrity sha512-fg4ylRnk52MsxcHdwZrXqw8+TT1oULDXX+eowHIwu68aUahBuz+Wgj1WzM/T+SHc0k6gEsKMNBNLnyeZQ+F2xg==
+
 "@capacitor/push-notifications@^9.0.2":
   version "9.0.2"
   resolved "https://registry.yarnpkg.com/@capacitor/push-notifications/-/push-notifications-9.0.2.tgz#9436157ddceb419fa4923ec9096284435484fb74"

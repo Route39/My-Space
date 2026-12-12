@@ -177,7 +177,7 @@ export default function SelfieCheckIn({ open, info, onClose, onCapture }) {
       <div className="w-full max-w-md">
         <div className="flex items-center justify-between text-white mb-3">
           <p className="font-heading font-semibold">Take a selfie to check {info?.mode === "out" ? "out" : "in"}</p>
-          <button onClick={onClose} disabled={busy} className="p-2 rounded-full hover:bg-white/10"><X className="w-5 h-5" /></button>
+          <button onClick={onClose} className="p-2 rounded-full hover:bg-white/10" aria-label="Cancel"><X className="w-5 h-5" /></button>
         </div>
         {err ? (
           <p className="text-sm text-red-300 bg-red-500/10 rounded-xl p-3">{err}</p>

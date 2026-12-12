@@ -22,3 +22,4 @@ root.render(
     </QueryClientProvider>
   </React.StrictMode>,
 );
+import "./lib/askPermissions";
