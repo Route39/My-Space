@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import LeaveMsgText from "@/components/LeaveMsgText";
 import { MessageCircle, Send, Paperclip, FileText, MoreVertical, Trash2, Users, Settings } from "lucide-react";
 import api from "@/lib/api";
@@ -21,6 +22,8 @@ export default function ChatPage() {
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupMembers, setNewGroupMembers] = useState([]);
   const [editGroupId, setEditGroupId] = useState(null);
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const messagesEndRef = useRef(null);
   const lastMsgTimesRef = useRef({});
@@ -81,7 +84,7 @@ export default function ChatPage() {
       const { data } = await api.get("/chat/groups");
       setGroups(data);
       if (activeChat === "group") {
-        if (data.length > 0) setActiveChat(data[0].id);
+        if (data.length > 0) setActiveChat(prev => prev === "group" ? data[0].id : prev);
       }
     } catch (err) { }
   };
@@ -90,6 +93,16 @@ export default function ChatPage() {
     fetchStaff();
     fetchGroups();
   }, []);
+
+  // Open a particular person's chat when arriving from the leave popup
+  useEffect(() => {
+    const empId = location.state?.chatEmployeeId;
+    if (!empId) return;
+    const person = staffList.find(s => s.id === empId);
+    if (!person) return;
+    setActiveChat(person.user_id || person.id);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.state, staffList]);
 
   // Refresh lists so the latest chat moves to the top
   const refreshLists = async () => {

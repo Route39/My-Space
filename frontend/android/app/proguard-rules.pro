@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep our own native classes
+-keep class com.route39.myspace.** { *; }
+
+# Keep line numbers so crash reports are readable
+-keepattributes SourceFile,LineNumberTable

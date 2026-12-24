@@ -47,7 +47,7 @@ export default function Signup() {
     setBusy(false);
   };
 
-  const canSubmit = form.company_name && form.slug && form.admin_name && form.admin_email && form.password.length >= 6 && slugState?.available;
+  const canSubmit = form.company_name && form.slug && form.admin_name && form.admin_email && form.password.length >= 8 && slugState?.available;
 
   return (
     <div className="min-h-screen bg-[#F6F8FA] flex flex-col lg:flex-row">
@@ -101,13 +101,14 @@ export default function Signup() {
             </div>
             <div>
               <Label className="text-slate-700">Password</Label>
-              <Input data-testid="signup-password" type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Min 6 characters" className="mt-1.5 rounded-xl h-11" required />
+              <Input data-testid="signup-password" type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} placeholder="Min 8 characters" className="mt-1.5 rounded-xl h-11" required />
             </div>
             {error && <p data-testid="signup-error" className="text-sm text-red-600">{error}</p>}
             <Button type="submit" data-testid="signup-submit" disabled={busy || !canSubmit} className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 font-medium">{busy ? "Creating…" : "Create workspace"}</Button>
           </form>
 
           <p className="text-center text-sm text-slate-500 mt-6">Already have a workspace? <Link to="/login" className="font-medium text-emerald-600">Sign in</Link></p>
+          <LegalLinks />
         </div>
       </div>
     </div>

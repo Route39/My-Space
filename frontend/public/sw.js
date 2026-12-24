@@ -9,10 +9,17 @@ self.addEventListener("push", (event) => {
   }));
 });
 
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(
-    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) =>
-      list.length ? list[0].focus() : self.clients.openWindow("/attendance"))
-  );
+  event.waitUntil((async () => {
+    const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    if (!list.length) return self.clients.openWindow("/attendance");
+    const win = await list[0].focus();
+    if (new URL(win.url).pathname !== "/attendance") {
+      await win.navigate("/attendance").catch(() => self.clients.openWindow("/attendance"));
+    }
+  })());
 });

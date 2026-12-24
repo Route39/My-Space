@@ -17,7 +17,7 @@ import {
 import { shortDate, dateStr } from "@/lib/format";
 import { DayPicker } from "react-day-picker";
 import "react-day-picker/dist/style.css";
-import { isWithinInterval, startOfDay, endOfDay, parseISO } from "date-fns";
+import { isWithinInterval, startOfDay, endOfDay, parseISO, format } from "date-fns";
 
 const TYPES = ["Casual Leave", "Sick Leave", "Work from Home", "Unpaid Leave", "Other"];
 
@@ -237,6 +237,16 @@ function ManagerLeave() {
 
   const [rowReason, setRowReason] = useState({});
   const [rowPP, setRowPP] = useState({});
+  const [dayReject, setDayReject] = useState(null);
+  const rejectDay = async () => {
+    const { leave, day } = dayReject;
+    try {
+      await api.put(`/leaves/${leave.id}/reject-date`, { date: day });
+      toast.success("Leave rejected");
+      load();
+    } catch (e) { toast.error(e?.response?.data?.detail || "Reject failed"); }
+    setDayReject(null);
+  };
   const postponeRow = async (l) => {
     const p = rowPP[l.id] || {};
     if (!p.from) { toast.error("Pick a new date"); return; }
@@ -346,7 +356,7 @@ function ManagerLeave() {
                         {shortDate(l.from_date)}{l.category === "Full Day" && l.from_date !== l.to_date ? ` → ${shortDate(l.to_date)}` : ""}
                       </td>
                       <td className="px-3 py-3 text-slate-600">{l.days}</td>
-                      <td className="px-5 py-3"><StatusBadge status={l.status} />{l.decided_by && l.status !== "Pending" && <div className="mt-1 text-xs text-slate-500">{l.status} by <b>{l.decided_by}</b>{l.decided_at ? ` · ${new Date(l.decided_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}` : ""}</div>}{l.decision_reason && <div className="mt-1 text-xs text-slate-600 italic">Reason: {l.decision_reason}</div>}{l.postponed && l.postponed_from && <div className="mt-1 text-xs text-amber-700">Postponed from {new Date(l.postponed_from).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</div>}{l.status === "Approved" && <div><input value={rowReason[l.id] || ""} onChange={(e) => setRowReason((r) => ({ ...r, [l.id]: e.target.value }))} placeholder="Reason (optional)" className="mt-2 block w-52 h-7 px-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500" /><Button size="sm" variant="outline" onClick={() => { act(l.id, "reject", rowReason[l.id]); setRowReason((r) => ({ ...r, [l.id]: "" })); }} data-testid={`reject-approved-${l.id}`} className="mt-2 h-7 rounded-lg border-red-200 text-red-600 hover:bg-red-50 text-xs"><X className="w-3 h-3 mr-1" />Reject</Button><Button size="sm" variant="outline" onClick={() => setRowPP((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="mt-2 ml-2 h-7 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">Postpone</Button>{rowPP[l.id] && <div className="mt-2 flex flex-wrap items-end gap-2"><label className="text-[10px] text-slate-600">New from<input type="date" value={rowPP[l.id].from} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], from: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>{l.category === "Full Day" && <label className="text-[10px] text-slate-600">New to<input type="date" min={rowPP[l.id].from} value={rowPP[l.id].to} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], to: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>}<Button size="sm" onClick={() => postponeRow(l)} className="h-7 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs">Confirm postpone</Button></div>}</div>}{l.status === "Rejected" && <div><input value={rowReason[l.id] || ""} onChange={(e) => setRowReason((r) => ({ ...r, [l.id]: e.target.value }))} placeholder="Reason (optional)" className="mt-2 block w-52 h-7 px-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500" /><Button size="sm" variant="outline" onClick={() => { act(l.id, "approve", rowReason[l.id]); setRowReason((r) => ({ ...r, [l.id]: "" })); }} data-testid={`approve-rejected-${l.id}`} className="mt-2 h-7 rounded-lg border-emerald-200 text-emerald-700 hover:bg-emerald-50 text-xs"><Check className="w-3 h-3 mr-1" />Approve</Button><Button size="sm" variant="outline" onClick={() => setRowPP((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="mt-2 ml-2 h-7 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">Postpone</Button>{rowPP[l.id] && <div className="mt-2 flex flex-wrap items-end gap-2"><label className="text-[10px] text-slate-600">New from<input type="date" value={rowPP[l.id].from} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], from: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>{l.category === "Full Day" && <label className="text-[10px] text-slate-600">New to<input type="date" min={rowPP[l.id].from} value={rowPP[l.id].to} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], to: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>}<Button size="sm" onClick={() => postponeRow(l)} className="h-7 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs">Confirm postpone</Button></div>}</div>}</td>
+                      <td className="px-5 py-3"><StatusBadge status={l.status} />{l.decided_by && l.status !== "Pending" && <div className="mt-1 text-xs text-slate-500">{l.status} by <b>{l.decided_by}</b>{l.decided_at ? ` · ${new Date(l.decided_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}` : ""}</div>}{l.decision_reason && <div className="mt-1 text-xs text-slate-600 italic">Reason: {l.decision_reason}</div>}{l.postponed && l.postponed_from && <div className="mt-1 text-xs text-amber-700">Postponed from {new Date(l.postponed_from).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</div>}{l.rejected_days?.length > 0 && <div className="mt-1 text-xs text-red-600">Leave request for {l.rejected_days.map((d) => shortDate(d)).join(", ")} was rejected</div>}{l.status === "Approved" && <div><input value={rowReason[l.id] || ""} onChange={(e) => setRowReason((r) => ({ ...r, [l.id]: e.target.value }))} placeholder="Reason (optional)" className="mt-2 block w-52 h-7 px-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500" /><Button size="sm" variant="outline" onClick={() => { act(l.id, "reject", rowReason[l.id]); setRowReason((r) => ({ ...r, [l.id]: "" })); }} data-testid={`reject-approved-${l.id}`} className="mt-2 h-7 rounded-lg border-red-200 text-red-600 hover:bg-red-50 text-xs"><X className="w-3 h-3 mr-1" />Reject</Button><Button size="sm" variant="outline" onClick={() => setRowPP((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="mt-2 ml-2 h-7 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">Postpone</Button>{rowPP[l.id] && <div className="mt-2 flex flex-wrap items-end gap-2"><label className="text-[10px] text-slate-600">New from<input type="date" value={rowPP[l.id].from} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], from: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>{l.category === "Full Day" && <label className="text-[10px] text-slate-600">New to<input type="date" min={rowPP[l.id].from} value={rowPP[l.id].to} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], to: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>}<Button size="sm" onClick={() => postponeRow(l)} className="h-7 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs">Confirm postpone</Button></div>}</div>}{l.status === "Rejected" && <div><input value={rowReason[l.id] || ""} onChange={(e) => setRowReason((r) => ({ ...r, [l.id]: e.target.value }))} placeholder="Reason (optional)" className="mt-2 block w-52 h-7 px-2 text-xs rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500" /><Button size="sm" variant="outline" onClick={() => { act(l.id, "approve", rowReason[l.id]); setRowReason((r) => ({ ...r, [l.id]: "" })); }} data-testid={`approve-rejected-${l.id}`} className="mt-2 h-7 rounded-lg border-emerald-200 text-emerald-700 hover:bg-emerald-50 text-xs"><Check className="w-3 h-3 mr-1" />Approve</Button><Button size="sm" variant="outline" onClick={() => setRowPP((x) => ({ ...x, [l.id]: x[l.id] ? null : { from: "", to: "" } }))} className="mt-2 ml-2 h-7 rounded-lg border-amber-200 text-amber-700 hover:bg-amber-50 text-xs">Postpone</Button>{rowPP[l.id] && <div className="mt-2 flex flex-wrap items-end gap-2"><label className="text-[10px] text-slate-600">New from<input type="date" value={rowPP[l.id].from} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], from: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>{l.category === "Full Day" && <label className="text-[10px] text-slate-600">New to<input type="date" min={rowPP[l.id].from} value={rowPP[l.id].to} onChange={(e) => setRowPP((x) => ({ ...x, [l.id]: { ...x[l.id], to: e.target.value } }))} className="block h-7 px-1 text-xs rounded border border-slate-200" /></label>}<Button size="sm" onClick={() => postponeRow(l)} className="h-7 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs">Confirm postpone</Button></div>}</div>}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -358,7 +368,7 @@ function ManagerLeave() {
         {/* Right Column: Calendar */}
         <div className="space-y-4">
           <div className="rounded-2xl bg-white border border-slate-200 p-5 overflow-hidden shadow-sm">
-            <h2 className="font-heading font-semibold text-slate-800 mb-4">Leave Calendar</h2>
+            <h2 className="font-heading font-semibold text-slate-800 mb-4">Calendar</h2>
             <div className="flex flex-col items-center">
               <style>{`
                 .rdp { --rdp-cell-size: 38px; margin: 0; }
@@ -447,10 +457,25 @@ function ManagerLeave() {
                             <span className={stateColor}>{stateStr}</span>
                           </p>
                         </div>
+                        {!(l.worked_dates || []).includes(format(selectedDate, "yyyy-MM-dd")) && (
+                          <Button size="sm" variant="outline" onClick={() => setDayReject({ leave: l, day: format(selectedDate, "yyyy-MM-dd") })} className="ml-auto h-7 rounded-lg border-red-200 text-red-600 hover:bg-red-50 text-xs">Reject</Button>
+                        )}
                       </div>
                     );
                   })
                 )}
+              </div>
+            </div>
+          )}
+
+          {dayReject && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+              <div className="bg-white rounded-2xl p-6 max-w-sm shadow-xl">
+                <p className="text-sm text-slate-700 mb-5">Reject the leave on <b>{shortDate(dayReject.day)}</b> for <b>{dayReject.leave.employee_name}</b>?</p>
+                <div className="flex justify-end gap-2">
+                  <Button variant="outline" className="rounded-xl" onClick={() => setDayReject(null)}>No</Button>
+                  <Button className="rounded-xl bg-red-600 hover:bg-red-700" onClick={rejectDay}>Yes</Button>
+                </div>
               </div>
             </div>
           )}

@@ -14,11 +14,11 @@ import { Input } from "@/components/ui/input";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { money } from "@/lib/format";
+import { money, todayIST } from "@/lib/format";
 
 export default function Payroll() {
   const nav39 = useNavigate();
-  const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(todayIST().slice(0, 7));
   const [rows, setRows] = useState([]);
   const [busy, setBusy] = useState(false);
   const [q, setQ] = useState("");

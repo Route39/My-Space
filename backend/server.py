@@ -11,6 +11,7 @@ from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import logging
 import base64
+import mimetypes
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 import uuid
@@ -74,9 +75,9 @@ def verify_password(p: str, h: str) -> bool:
         return False
 
 
-def create_token(user_id: str, email: str, role: str, org_id: Optional[str] = None) -> str:
+def create_token(user_id: str, email: str, role: str, org_id: Optional[str] = None, tv: int = 0) -> str:
     payload = {"sub": user_id, "email": email, "role": role, "org_id": org_id,
-               "exp": now_utc() + timedelta(days=7)}
+               "exp": now_utc() + timedelta(days=7), "tv": tv}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
 
@@ -99,6 +100,12 @@ async def get_current_user(request: Request) -> dict:
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
     user.pop("password_hash", None)
+    if payload.get("tv", 0) != user.get("token_version", 0):
+        raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
+    if user.get("role") != "super_admin":
+        company = await db.companies.find_one({"id": user.get("org_id")}, {"_id": 0, "active": 1})
+        if company is None or not company.get("active", True):
+            raise HTTPException(status_code=401, detail="This workspace is inactive. Please contact support.")
     await ensure_emp_active(user, request.url.path, request.method)
     return user
 
@@ -162,7 +169,7 @@ class EmployeeIn(BaseModel):
     shift_id: Optional[str] = None
     location: str = ""
     work_mode: str = "Office"
-    role: str = "staff"
+    role: Literal["staff", "team_leader", "admin_staff", "admin"] = "staff"
     password: Optional[str] = None
 
 
@@ -380,6 +387,61 @@ def shift_auto_hours(shift: Optional[dict]) -> float:
 from pathlib import Path
 SELFIE_DIR = Path(__file__).parent / "uploads" / "selfies"
 
+# ---------------- upload checks ----------------
+_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"                 # old Office files (also password-protected new ones)
+_ZIP = (b"PK\x03\x04", b"PK\x05\x06")
+FILE_SIGNATURES = {
+    ".pdf": (b"%PDF",), ".rtf": (b"{\\rtf",), ".rar": (b"Rar!\x1a\x07",), ".zip": _ZIP, ".odt": _ZIP,
+    ".doc": (_OLE,), ".xls": (_OLE,), ".ppt": (_OLE,),
+    ".docx": _ZIP + (_OLE,), ".xlsx": _ZIP + (_OLE,), ".pptx": _ZIP + (_OLE,),
+}
+TEXT_EXTS = (".txt", ".csv", ".json")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+
+def image_mime(data: bytes) -> Optional[str]:
+    """Real image type, read from the first bytes of the file."""
+    if data.startswith(b"\xff\xd8\xff"): return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"): return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")): return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP": return "image/webp"
+    return None
+
+async def read_upload(file: UploadFile, max_bytes: int, too_big: str) -> bytes:
+    """Read in pieces and stop as soon as the limit is crossed."""
+    data = bytearray()
+    while chunk := await file.read(64 * 1024):
+        data.extend(chunk)
+        if len(data) > max_bytes:
+            raise HTTPException(status_code=400, detail=too_big)
+    return bytes(data)
+
+def check_file_type(filename: str, data: bytes) -> str:
+    """Allow only listed extensions whose content matches. Returns the content type to store."""
+    ext = Path(filename or "").suffix.lower()
+    mime = None
+    if ext in IMAGE_EXTS:
+        mime = image_mime(data)
+    elif ext in TEXT_EXTS:
+        if b"\x00" not in data or data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            mime = {".txt": "text/plain", ".csv": "text/csv", ".json": "application/json"}[ext]
+    elif ext in FILE_SIGNATURES and data.startswith(FILE_SIGNATURES[ext]):
+        mime = mimetypes.guess_type("f" + ext)[0] or "application/octet-stream"
+    if not mime:
+        raise HTTPException(status_code=400, detail="File type not allowed")
+    return mime
+
+def check_image_data_url(value: str, max_bytes: int, allowed: tuple, error: str):
+    """For images sent as data:image/...;base64 text."""
+    try:
+        head, b64 = value.split(",", 1)
+        if not head.startswith("data:image/") or not head.endswith(";base64") or len(b64) > max_bytes * 4 // 3 + 4:
+            raise ValueError
+        ok = image_mime(base64.b64decode(b64, validate=True)) in allowed
+    except ValueError:
+        ok = False
+    if not ok:
+        raise HTTPException(status_code=400, detail=error)
+
 FIRST_HALF_LEAVE_START = "13:30"  # 1st-half leave: check in by 13:30 (+ shift grace)
 
 
@@ -515,13 +577,15 @@ async def run_migrations():
             {"$setOnInsert": {"id": uid(), "start_time": "10:00", "end_time": "19:00", "grace_minutes": 10}},
             upsert=True)
     await db.companies.update_one({"name": "Route39 Technologies"}, {"$set": {"slug": "route39"}})
-    if not await db.users.find_one({"role": "super_admin"}):
+    super_password = os.environ.get("SUPER_ADMIN_PASSWORD", "")
+    if super_password and not await db.users.find_one({"role": "super_admin"}):
         await db.users.insert_one({"id": uid(), "org_id": None, "email": "platform@attendy.in",
-                                   "password_hash": hash_password("super123"), "name": "Platform Admin",
+                                   "password_hash": hash_password(super_password), "name": "Platform Admin",
                                    "role": "super_admin", "employee_id_ref": None, "created_at": now_utc().isoformat()})
-    if not await db.companies.find_one({"slug": "demo"}):
+    demo_password = os.environ.get("DEMO_ADMIN_PASSWORD", "")
+    if demo_password and not await db.companies.find_one({"slug": "demo"}):
         try:
-            await create_organization("Demo Company", "demo", "Demo Admin", "demo@attendy.app", "demo123", address="Demo Street, Mumbai")
+            await create_organization("Demo Company", "demo", "Demo Admin", "demo@attendy.app", demo_password, address="Demo Street, Mumbai")
         except Exception:
             pass
     try:
@@ -560,6 +624,8 @@ async def slug_available(slug: str):
 @api.post("/onboarding/signup")
 async def signup(body: SignupIn):
     slug = validate_slug(body.slug)
+    if len(body.password or "") < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     org_id, user_id = await create_organization(body.company_name, slug, body.admin_name, body.admin_email, body.password)
     user = await db.users.find_one({"id": user_id}, {"_id": 0})
     user.pop("password_hash", None)
@@ -605,7 +671,7 @@ async def login(body: LoginIn):
             raise HTTPException(status_code=403, detail="This workspace is inactive. Please contact support.")
         if body.tenant_slug and company.get("slug") != body.tenant_slug.lower().strip():
             raise HTTPException(status_code=403, detail="This account belongs to a different workspace")
-    token = create_token(user["id"], user["email"], user["role"], user.get("org_id"))
+    token = create_token(user["id"], user["email"], user["role"], user.get("org_id"), user.get("token_version", 0))
     user.pop("password_hash", None)
     user.pop("_id", None)
     return {"token": token, "user": user}
@@ -753,6 +819,20 @@ async def _nominatim_search(c, q):
 GOOGLE_MAPS_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "")
 
 
+def is_google_maps_url(url) -> bool:
+    """True only for Google Maps links on the default port."""
+    if url.scheme not in ("http", "https") or url.port is not None or url.userinfo:
+        return False
+    host, path = url.host.lower(), url.path
+    if host in ("maps.app.goo.gl", "maps.google.com", "maps.google.co.in"):
+        return True
+    if host == "goo.gl":
+        return path.startswith("/maps/")
+    if host in ("google.com", "www.google.com", "google.co.in", "www.google.co.in"):
+        return path == "/maps" or path.startswith("/maps/")
+    return False
+
+
 @api.post("/locations/geocode")
 async def geocode_address(body: GeocodeIn, user: dict = Depends(require_roles("admin"))):
     import httpx
@@ -771,10 +851,21 @@ async def geocode_address(body: GeocodeIn, user: dict = Depends(require_roles("a
     # Google Maps link (full or short), e.g. https://maps.app.goo.gl/xxxx
     if addr.lower().startswith("http"):
         try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True,
+            url = httpx.URL(addr)
+            async with httpx.AsyncClient(timeout=10, follow_redirects=False,
                                          headers={"User-Agent": "Mozilla/5.0"}) as c:
-                resp = await c.get(addr)
-            final = str(resp.url)
+                for _ in range(6):  # the link itself + up to 5 redirects, each one checked
+                    if not is_google_maps_url(url):
+                        raise HTTPException(status_code=400, detail="Only Google Maps links are allowed")
+                    resp = await c.get(url)
+                    if not resp.next_request:
+                        break
+                    url = resp.next_request.url
+                else:
+                    raise HTTPException(status_code=400, detail="That link redirects too many times")
+            final = str(url)
+        except HTTPException:
+            raise
         except Exception:
             raise HTTPException(status_code=502, detail="Could not open that link. Please try again.")
         for pat in (r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)", r"@(-?\d+\.\d+),(-?\d+\.\d+)",
@@ -1033,17 +1124,23 @@ async def list_employees(user: dict = Depends(get_current_user)):
     return emps
 
 
+async def ensure_unique_contact(email: str, phone: str, not_me: dict):
+    """Stop two accounts sharing an email or mobile number. Empty values are skipped."""
+    if email and await db.users.find_one({**not_me, "email": email}, {"_id": 1}):
+        raise HTTPException(status_code=400, detail="Email already exists")
+    if phone:
+        match = phone
+        digits = re.sub(r"\D", "", phone)
+        if len(digits) >= 10 and re.fullmatch(r"[\d\s()+-]+", phone):  # same number with or without +91, 0 or spaces
+            match = {"$regex": r"^\s*(\+?91|0)?[\s-]*" + r"[\s-]*".join(digits[-10:]) + r"\s*$"}
+        if await db.users.find_one({**not_me, "phone": match}, {"_id": 1}):
+            raise HTTPException(status_code=400, detail="Phone number already in use")
+
+
 @api.post("/employees")
 async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("admin"))):
     email = body.email.lower().strip() if body.email else ""
-    if email:
-        existing = await db.users.find_one({"email": email})
-        if existing:
-            raise HTTPException(status_code=400, detail="Email already exists")
-    if body.phone:
-        existing_phone = await db.users.find_one({"phone": body.phone})
-        if existing_phone:
-            raise HTTPException(status_code=400, detail="Phone number already in use")
+    await ensure_unique_contact(email, body.phone, {})
     emp_id = uid()
     user_id = uid()
     code = await next_emp_code(user["org_id"], body.phone)
@@ -1098,6 +1195,14 @@ async def update_employee(emp_id: str, body: EmployeeIn, user: dict = Depends(re
     email = body.email.lower().strip() if body.email else ""
     upd = body.model_dump(exclude={"password", "role"})
     upd["email"] = email
+
+    # check only values that are being changed, before anything is saved
+    login = await db.users.find_one({"employee_id_ref": emp_id, "org_id": user["org_id"]}, {"_id": 0, "email": 1, "phone": 1}) or {}
+    await ensure_unique_contact(email if email != (login.get("email") or "").lower() else "",
+                                body.phone if body.phone != login.get("phone") else "",
+                                {"employee_id_ref": {"$ne": emp_id}})
+    if body.password and len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     
     await db.employees.update_one({"id": emp_id, "org_id": user["org_id"]}, {"$set": upd})
     
@@ -1107,7 +1212,10 @@ async def update_employee(emp_id: str, body: EmployeeIn, user: dict = Depends(re
     if "role" in body.model_fields_set and body.role:
         user_upd["role"] = body.role
         
-    await db.users.update_one({"employee_id_ref": emp_id, "org_id": user["org_id"]}, {"$set": user_upd})
+    change = {"$set": user_upd}
+    if body.password:
+        change["$inc"] = {"token_version": 1}
+    await db.users.update_one({"employee_id_ref": emp_id, "org_id": user["org_id"]}, change)
     return await db.employees.find_one({"id": emp_id, "org_id": user["org_id"]}, {"_id": 0})
 
 class DeactivateIn(BaseModel):
@@ -1198,8 +1306,16 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
             raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
         updates["password_hash"] = hash_password(body.password)
         
+    if body.phone:
+        emp = await get_employee_for_user(user)
+        if body.phone != (emp or {}).get("phone"):
+            await ensure_unique_contact("", body.phone, {"id": {"$ne": user["id"]}})
+
     if updates:
-        await db.users.update_one({"id": user["id"]}, {"$set": updates})
+        change = {"$set": updates}
+        if body.password:
+            change["$inc"] = {"token_version": 1}
+        await db.users.update_one({"id": user["id"]}, change)
         
     # Update employee details if an employee record exists
     if user.get("employee_id_ref"):
@@ -1224,7 +1340,10 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
         if emp_updates:
             await db.employees.update_one({"id": user["employee_id_ref"]}, {"$set": emp_updates})
             
-    return await db.users.find_one({"id": user["id"]}, {"_id": 0, "password": 0, "password_hash": 0})
+    doc = await db.users.find_one({"id": user["id"]}, {"_id": 0, "password": 0, "password_hash": 0})
+    if body.password:
+        doc["token"] = create_token(doc["id"], doc["email"], doc["role"], doc.get("org_id"), doc.get("token_version", 0))
+    return doc
 
 
 class ChangePasswordIn(BaseModel):
@@ -1238,12 +1357,13 @@ async def change_password(body: ChangePasswordIn, user: dict = Depends(get_curre
     # 400 (not 401) so the frontend does not treat it as an expired session
     if not full or not verify_password(body.current_password or "", full.get("password_hash") or ""):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
-    if len(body.new_password or "") < 6:
-        raise HTTPException(status_code=400, detail="New password must be at least 6 characters")
+    if len(body.new_password or "") < 8:
+        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
     if body.current_password == body.new_password:
         raise HTTPException(status_code=400, detail="New password must be different")
-    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(body.new_password)}})
-    return {"ok": True}
+    version = full.get("token_version", 0) + 1
+    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(body.new_password), "token_version": version}})
+    return {"ok": True, "token": create_token(user["id"], user["email"], user["role"], user.get("org_id"), version)}
 
 
 class DeleteAccountIn(BaseModel):
@@ -1360,6 +1480,7 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
             raise HTTPException(status_code=400, detail="Location is required to check in. Turn on GPS and try again.")
         if not body.selfie or not body.selfie.startswith("data:image"):
             raise HTTPException(status_code=400, detail="Selfie is required to check in.")
+        check_image_data_url(body.selfie, 3_000_000, ("image/jpeg",), "Invalid photo. Please retake.")
         if len(body.selfie) > 3_000_000:
             raise HTTPException(status_code=400, detail="Photo is too large. Please retake.")
     # ---- office geofence ----
@@ -1460,12 +1581,8 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         })
         late_count = prior_late + 1
         if late_count > late_limit:
-            late_penalty, half_after = await get_late_rules(user["org_id"])
-            status = "Half Day"
-            ci_dt = datetime.fromisoformat(ci) if isinstance(ci, str) else ci
-            hh, mm = parse_hm(half_after)
-            if (ci_dt.hour, ci_dt.minute) > (hh, mm):
-                status = "Half Day"
+            late_penalty, _ = await get_late_rules(user["org_id"])
+            status = late_penalty
 
     hd_reason = None
     if hd_any and not is_week_off(today):
@@ -1473,21 +1590,27 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         hd_reason = {"status_reason": "Half-day leave", "status_reason_by": "System"}
 
     if existing:
-        if existing.get("status") == "Leave":
-            await release_leave_day(emp, today, user["org_id"])
-        new_status = status if (hd_reason or existing.get("status") in ("Leave", "Week Off", "Permission")) else existing.get("status", status)
+        new_status = status if (hd_reason or existing.get("status") in ("Leave", "Week Off", "Permission", "Absent")) else existing.get("status", status)
         upd = {"check_in": ci, "check_out": None, "hours": 0, "auto_checkout": False, "status": new_status, "late_checkin": late_checkin, **geo}
         if hd_reason:
             upd.update(hd_reason)
         elif new_status == "Half Day" and not existing.get("status_reason"):
             upd.update({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"})
-        await db.attendance.update_one({"id": existing["id"]}, {"$set": upd})
+        res = await db.attendance.update_one({"id": existing["id"], "check_in": {"$in": [None, ""]}}, {"$set": upd})
+        if not res.modified_count:
+            raise HTTPException(status_code=400, detail="Already checked in")
+        if existing.get("status") == "Leave":
+            await release_leave_day(emp, today, user["org_id"])
         doc = await db.attendance.find_one({"id": existing["id"]}, {"_id": 0})
     else:
         doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
                "date": today, "check_in": ci, "check_out": None, "hours": 0, "status": status,
                "late_checkin": late_checkin, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {}), **(hd_reason or {})}
-        await db.attendance.insert_one(doc)
+        doc["day_key"] = f"{emp['id']}:{today}"
+        try:
+            await db.attendance.insert_one(doc)
+        except DuplicateKeyError:
+            raise HTTPException(status_code=400, detail="Already checked in")
         doc.pop("_id", None)
     doc["late_count_month"] = late_count
     doc["late_excuses_left"] = max(0, late_limit - late_count) if late_checkin else None
@@ -1968,6 +2091,7 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
             raise HTTPException(status_code=400, detail="Location is required to check out. Turn on GPS and try again.")
         if not body.selfie or not body.selfie.startswith("data:image"):
             raise HTTPException(status_code=400, detail="Selfie is required to check out.")
+        check_image_data_url(body.selfie, 3_000_000, ("image/jpeg",), "Invalid photo. Please retake.")
         if len(body.selfie) > 3_000_000:
             raise HTTPException(status_code=400, detail="Photo is too large. Please retake.")
     if body and body.lat is not None and body.lng is not None:
@@ -2236,6 +2360,8 @@ async def edit_attendance(att_id: str, body: AttendanceEditIn, user: dict = Depe
     if upd.get("status") and upd["status"] != existing.get("status"):
         upd.update(await record_manual_change(user, att_id, existing["employee_id"], existing["date"],
                                               existing.get("status"), upd["status"]))
+    if upd.get("status") == "Present":
+        upd["late_checkin"] = False  # admin excused it, so it no longer counts
     await db.attendance.update_one({"id": att_id, "org_id": user["org_id"]}, {"$set": upd})
     rec = await db.attendance.find_one({"id": att_id, "org_id": user["org_id"]}, {"_id": 0})
     await attach_manual_history([rec])
@@ -2312,6 +2438,8 @@ async def apply_attendance_mark(employee_id: str, date_str: str, status: str, us
 
     if existing:
         sets, unsets = {"status": status, **extra}, {}
+        if manual and status == "Present":
+            sets["late_checkin"] = False  # admin excused it, so it no longer counts
         if changed and not extra:
             unsets.update({"status_reason": "", "status_reason_by": "", "status_reason_at": ""})
         if changed:
@@ -2495,7 +2623,7 @@ async def my_leaves(user: dict = Depends(get_current_user)):
 
 
 def is_leave_admin(user: dict) -> bool:
-    return user["role"] in ("admin", "admin_staff") or user.get("phone") == "9626573939"
+    return user["role"] in ("admin", "admin_staff")
 
 def require_leave_admin():
     async def dep(user: dict = Depends(get_current_user)):
@@ -2523,6 +2651,10 @@ async def mark_leave_decision_seen(leave_id: str, user: dict = Depends(get_curre
 @api.get("/leaves/pending")
 async def pending_leaves(user: dict = Depends(require_leave_admin())):
     leaves = await db.leaves.find({"org_id": user["org_id"], "status": "Pending"}, {"_id": 0}).sort("applied_at", -1).to_list(100)
+    if is_leave_admin(user):
+        for l in leaves:
+            emp = await db.employees.find_one({"id": l["employee_id"], "org_id": user["org_id"]}, {"_id": 0, "phone": 1})
+            l["phone"] = (emp or {}).get("phone", "")
     return leaves
 
 @api.get("/leaves/came-to-work")
@@ -2665,6 +2797,62 @@ async def reject_leave(leave_id: str, payload: dict = None, user: dict = Depends
     return await db.leaves.find_one({"id": leave_id}, {"_id": 0})
 
 
+class RejectDateIn(BaseModel):
+    date: str
+    reason: str = ""
+
+
+@api.put("/leaves/{leave_id}/reject-date")
+async def reject_leave_date(leave_id: str, body: RejectDateIn, user: dict = Depends(require_leave_admin())):
+    """Reject only one date of an approved leave; the other dates stay approved."""
+    leave = await db.leaves.find_one({"id": leave_id, "org_id": user["org_id"]}, {"_id": 0})
+    if not leave:
+        raise HTTPException(status_code=404, detail="Not found")
+    day = body.date
+    reason = (body.reason or "").strip()
+    if leave.get("status") != "Approved" or not (leave["from_date"] <= day <= leave["to_date"]):
+        raise HTTPException(status_code=400, detail="This date is not part of an approved leave")
+    worked = leave.get("worked_dates") or []
+    if day in worked:
+        raise HTTPException(status_code=400, detail="Employee already came to work on this date")
+
+    first, last = date.fromisoformat(leave["from_date"]), date.fromisoformat(leave["to_date"])
+    all_days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+    pos = all_days.index(day)
+    # dates still on leave before and after the rejected one
+    parts = [p for p in (all_days[:pos], all_days[pos + 1:]) if any(d not in worked for d in p)]
+    if not parts:  # nothing else left, so this is a normal full rejection
+        return await reject_leave(leave_id, {"reason": reason}, user)
+
+    note = (leave.get("rejected_days") or []) + [day]
+
+    def part_fields(p):
+        return {"from_date": p[0], "to_date": p[-1], "days": len([d for d in p if d not in worked]),
+                "worked_dates": [d for d in worked if d in p], "rejected_days": note}
+
+    res = await db.leaves.update_one(
+        {"id": leave_id, "status": "Approved", "from_date": leave["from_date"], "to_date": leave["to_date"]},
+        {"$set": part_fields(parts[0])})
+    if not res.modified_count:
+        raise HTTPException(status_code=400, detail="Leave already changed. Please refresh.")
+    if len(parts) == 2:  # middle date: the later dates become their own approved leave
+        await db.leaves.insert_one({**leave, **part_fields(parts[1]), "id": uid(), "decision_seen": True})
+
+    bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(leave.get("leave_type"))
+    if bal_field:
+        await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {bal_field: -1}})
+    att = await db.attendance.find_one({"employee_id": leave["employee_id"], "date": day, "org_id": user["org_id"]})
+    if att and not att.get("check_in") and att.get("status") in ("Leave", "Half Day", "Permission", "Work from Home"):
+        await db.attendance.delete_one({"id": att["id"]})
+
+    nice = date.fromisoformat(day).strftime("%d %b")
+    await post_leave_update(user["org_id"], f"❌ {leave['employee_name']}'s {leave.get('leave_type')} on {nice} was rejected by {user.get('name')}", user["id"])
+    emp_user = await db.users.find_one({"employee_id_ref": leave["employee_id"]})
+    if emp_user:
+        await create_notification(emp_user["id"], "leave", f"Your leave on {nice} was rejected by {user.get('name')}{(' | Reason: ' + reason) if reason else ''}")
+    return {"ok": True}
+
+
 # ---------------- tasks ----------------
 def serialize_task(t: dict) -> dict:
     t.pop("_id", None)
@@ -2675,6 +2863,10 @@ async def ensure_task(task_id: str, user: dict) -> dict:
     t = await db.tasks.find_one({"id": task_id, "org_id": user["org_id"]}, {"_id": 0})
     if not t:
         raise HTTPException(status_code=404, detail="Not found")
+    if user["role"] == "staff":  # staff can use only tasks assigned to them
+        emp = await get_employee_for_user(user)
+        if not emp or t.get("assignee_id") != emp["id"]:
+            raise HTTPException(status_code=403, detail="Not allowed")
     return t
 
 
@@ -2720,15 +2912,14 @@ async def create_task(body: TaskIn, user: dict = Depends(require_roles("admin", 
 
 @api.get("/tasks/{task_id}")
 async def get_task(task_id: str, user: dict = Depends(get_current_user)):
-    t = await db.tasks.find_one({"id": task_id, "org_id": user["org_id"]}, {"_id": 0})
-    if not t:
-        raise HTTPException(status_code=404, detail="Not found")
-    return t
+    return await ensure_task(task_id, user)
 
 
 @api.put("/tasks/{task_id}")
 async def update_task(task_id: str, body: TaskUpdateIn, user: dict = Depends(get_current_user)):
     await ensure_task(task_id, user)
+    if user["role"] == "staff":  # staff can't edit task details or reassign
+        raise HTTPException(status_code=403, detail="Not allowed")
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
     if "assignee_id" in upd:
         ae = await db.employees.find_one({"id": upd["assignee_id"], "org_id": user["org_id"]}, {"_id": 0})
@@ -3285,10 +3476,8 @@ async def delete_myspace(item_id: str, user: dict = Depends(get_current_user)):
 
 @api.post("/myspace/upload")
 async def myspace_upload(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    data = await file.read()
-    if len(data) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 5MB)")
-    ctype = file.content_type or "application/octet-stream"
+    data = await read_upload(file, 5 * 1024 * 1024, "File too large (max 5MB)")
+    ctype = check_file_type(file.filename, data)
     b64 = base64.b64encode(data).decode()
     fid = uid()
     await db.myspace_files.insert_one({"id": fid, "org_id": user["org_id"], "owner_id": user["id"],
@@ -3331,6 +3520,9 @@ async def get_announcements(user: dict = Depends(get_current_user)):
 
 @api.post("/announcements")
 async def create_announcement(body: AnnouncementIn, user: dict = Depends(require_roles("admin", "team_leader"))):
+    if body.image_data:
+        check_image_data_url(body.image_data, 10 * 1024 * 1024,
+                             ("image/jpeg", "image/png", "image/gif", "image/webp"), "Only JPG, PNG, GIF or WEBP images up to 10MB")
     now = now_ist()
     expires_at = now + timedelta(days=body.duration_days)
     if body.expiry_date:
@@ -3455,8 +3647,8 @@ async def chat_upload(file: UploadFile = File(...), user: dict = Depends(get_cur
     ext=_os.path.splitext(file.filename or "")[1].lower()
     if ext not in {".jpg",".jpeg",".png",".webp",".gif",".pdf",".doc",".docx",".xls",".xlsx",".csv",".txt",".zip",".rar",".ppt",".pptx",".rtf",".odt",".json"}:
         raise HTTPException(400,"File type not allowed")
-    data=await file.read()
-    if len(data)>10*1024*1024: raise HTTPException(400,"Max 10 MB")
+    data=await read_upload(file, 10*1024*1024, "Max 10 MB")
+    check_file_type(file.filename, data)
     name=uid()+ext; await db.chat_files.insert_one({"name": name, "data": data, "filename": file.filename, "size": len(data)})
     kind="image" if ext in {".jpg",".jpeg",".png",".webp",".gif"} else "file"
     return {"url":f"/api/chat/file/{name}","name":file.filename,"type":kind}
@@ -3758,7 +3950,8 @@ app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', 'http://localhost:3000').split(','),
+    allow_origins=[o.strip() for o in os.environ.get('CORS_ORIGINS', 'http://localhost:3000').split(',') if o.strip()]
+                  + ["https://localhost", "http://localhost", "capacitor://localhost"],
     allow_origin_regex=os.environ.get('CORS_ORIGIN_REGEX', r'https://([a-z0-9-]+\.)?attendy\.in'),
     allow_methods=["*"],
     allow_headers=["*"],
@@ -3814,6 +4007,7 @@ async def lifespan(app):
     await seed_all(db)
     await run_migrations()
     await ensure_indexes()
+    await db.attendance.create_index("day_key", unique=True, sparse=True)
     app.state.auto_checkout_task = asyncio.create_task(auto_checkout_loop())
     app.state.still_working_push_task = asyncio.create_task(still_working_push_loop())
     app.state.still_working_fcm_task = asyncio.create_task(still_working_fcm_loop())

@@ -6,6 +6,7 @@ import { apiErr } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import LegalLinks from "@/components/LegalLinks";
 
 export default function Login() {
   const { login, tenant } = useAuth();
@@ -79,6 +80,7 @@ export default function Login() {
             {error && <p data-testid="login-error" className="text-sm text-red-600">{error}</p>}
             <Button onClick={submit} data-testid="login-submit" disabled={busy} style={{ backgroundColor: accent }} className="w-full h-11 rounded-xl hover:opacity-90 font-medium text-white">{busy ? "Signing in…" : "Sign in"}</Button>
           </div>
+          <LegalLinks />
 
         </div>
       </div>

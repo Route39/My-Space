@@ -114,11 +114,12 @@ function ChangePasswordModal({ onClose }) {
   const onSubmit = async (e) => {
     e.preventDefault();
     setError("");
-    if (f.next.length < 6) return setError("New password must be at least 6 characters");
+    if (f.next.length < 8) return setError("New password must be at least 8 characters");
     if (f.next !== f.confirm) return setError("New passwords do not match");
     setBusy(true);
     try {
-      await api.post("/auth/change-password", { current_password: f.current, new_password: f.next });
+      const { data: res } = await api.post("/auth/change-password", { current_password: f.current, new_password: f.next });
+      if (res.token) localStorage.setItem("attendy_token", res.token);
       toast.success("Password changed successfully");
       onClose();
       return;
@@ -230,7 +231,8 @@ function EditProfileModal({ user, employee, onClose, onSuccess }) {
       const payload = { ...data };
       if (!data.password) delete payload.password;
       if (!canEditJoin) delete payload.joining_date;
-      await api.put("/users/me", payload);
+      const { data: res } = await api.put("/users/me", payload);
+      if (res.token) localStorage.setItem("attendy_token", res.token);
       toast.success("Profile updated successfully");
       onSuccess();
     } catch (err) {

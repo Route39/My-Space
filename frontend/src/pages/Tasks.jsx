@@ -17,7 +17,7 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { PRIORITY, shortDate } from "@/lib/format";
+import { PRIORITY, shortDate, todayIST } from "@/lib/format";
 
 const COLUMNS = [
   { id: "todo", label: "To Do", accent: "bg-slate-400" },
@@ -115,7 +115,7 @@ export default function Tasks() {
 }
 
 function CreateTask({ emps, open, setOpen, onCreated }) {
-  const [form, setForm] = useState({ title: "", description: "", assignee_id: "", due_date: new Date().toISOString().slice(0, 10), priority: "Medium" });
+  const [form, setForm] = useState({ title: "", description: "", assignee_id: "", due_date: todayIST(), priority: "Medium" });
   const [checklist, setChecklist] = useState([""]);
   const [busy, setBusy] = useState(false);
   const submit = async () => {
@@ -123,7 +123,7 @@ function CreateTask({ emps, open, setOpen, onCreated }) {
     try {
       await api.post("/tasks", { ...form, checklist: checklist.filter((c) => c.trim()) });
       toast.success("Task created"); setOpen(false);
-      setForm({ title: "", description: "", assignee_id: "", due_date: new Date().toISOString().slice(0, 10), priority: "Medium" });
+      setForm({ title: "", description: "", assignee_id: "", due_date: todayIST(), priority: "Medium" });
       setChecklist([""]); onCreated();
     } catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
     setBusy(false);

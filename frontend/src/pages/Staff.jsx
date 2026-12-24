@@ -15,7 +15,7 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { money, dateStr, shiftLabel, lateAfter, fmtHM } from "@/lib/format";
+import { money, dateStr, shiftLabel, lateAfter, fmtHM, todayIST } from "@/lib/format";
 import { locationOptions } from "@/lib/locations";
 
 export default function Staff() {
@@ -38,7 +38,7 @@ export default function Staff() {
   const [form, setForm] = useState({ name: "", email: "", phone: "", password: "", department: "", designation: "", monthly_salary: "", shift_id: "", location: "", joining_date: "", role: "staff", work_mode: "Office" });
 
   const load = async () => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = todayIST();
     const [e, d, dg, s, att, loc_res] = await Promise.all([
       api.get("/employees"), api.get("/departments"), api.get("/designations"), api.get("/shifts"),
       api.get("/attendance", { params: { date: today } }).catch(() => ({ data: [] })),

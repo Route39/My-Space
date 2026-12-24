@@ -4,7 +4,7 @@ import { useLocation } from "react-router-dom";
 import api from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { toast } from "sonner";
-import { Check, X, GripHorizontal, CalendarClock } from "lucide-react";
+import { Check, X, GripHorizontal, CalendarClock, MessageCircle, Send } from "lucide-react";
 import { Avatar } from "@/components/common";
 import { dateStr } from "@/lib/format";
 import { Button } from "@/components/ui/button";
@@ -71,7 +71,7 @@ function useDraggable(storageKey, fallback, ref) {
 }
 
 export default function LeaveApprovalPopup() {
-  const { user } = useAuth();
+  const { user, employee } = useAuth();
   const location = useLocation();
   const isDashboard = location.pathname === "/";
   const [pending, setPending] = useState([]);
@@ -82,7 +82,7 @@ export default function LeaveApprovalPopup() {
   const panel = useDraggable("leave_popup_pos", () => ({ x: 20, y: 80 }), panelRef);
   const bubble = useDraggable("leave_bubble_pos", () => ({ x: window.innerWidth - BUBBLE - 24, y: window.innerHeight - BUBBLE - 90 }), bubbleRef);
 
-  const canApprove = user?.role === "admin" || user?.role === "admin_staff" || user?.phone === "9626573939";
+  const canApprove = user?.role === "admin" || user?.role === "admin_staff";
 
   const load = async () => {
     try {
@@ -138,6 +138,17 @@ export default function LeaveApprovalPopup() {
   };
   const total = pending.length + worked.length;
 
+  const [wa, setWa] = useState(null); // { id: leave id, text }
+  const sendWhatsApp = (l) => {
+    const text = (wa?.text || "").trim();
+    if (!text) return;
+    let num = String(l.phone || "").replace(/\D/g, "").replace(/^0+/, "");
+    if (num.length === 10) num = "91" + num;
+    if (num.length < 11 || num.length > 15) { toast.error("No valid phone number for this employee"); return; }
+    window.open(`https://wa.me/${num}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    setWa(null);
+  };
+
   if (!canApprove || total === 0) return null;
 
   if (!open) {
@@ -180,14 +191,34 @@ export default function LeaveApprovalPopup() {
       </div>
       <div className="max-h-96 overflow-y-auto p-3 space-y-3 snap-y snap-mandatory">
         {pending.map((l) => (
-          <div key={l.id} className="snap-start bg-slate-50 rounded-xl p-3 border border-slate-100">
+          <div key={l.id} className="relative snap-start bg-slate-50 rounded-xl p-3 border border-slate-100">
             <div className="flex items-center gap-2 mb-2">
               <Avatar name={l.employee_name} size={28} />
               <div>
                 <p className="text-sm font-semibold text-slate-800 leading-none">{l.employee_name}</p>
                 <p className="text-[10px] text-slate-500 mt-1">{l.leave_type}</p>
               </div>
+              {l.employee_id !== employee?.id && (
+                <button type="button" data-nodrag title="WhatsApp" aria-label={`WhatsApp ${l.employee_name}`} onClick={() => setWa((w) => (w?.id === l.id ? null : { id: l.id, text: "" }))}
+                  className="ml-auto shrink-0 w-8 h-8 rounded-lg border border-emerald-200 text-emerald-600 bg-white flex items-center justify-center hover:bg-emerald-50">
+                  <MessageCircle className="w-4 h-4" />
+                </button>
+              )}
             </div>
+            {wa?.id === l.id && (
+              <div data-nodrag onPointerDown={(e) => e.stopPropagation()} className="absolute right-3 top-12 z-10 w-60 p-2 rounded-xl bg-white border border-slate-200 shadow-xl select-text cursor-auto">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[11px] font-semibold text-slate-600">WhatsApp message</span>
+                  <button type="button" aria-label="Close message box" onClick={() => setWa(null)} className="text-slate-400 hover:text-slate-700">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <textarea autoFocus rows={3} value={wa.text} onChange={(e) => setWa({ id: l.id, text: e.target.value })} placeholder="Type a message" className="w-full text-xs p-2 rounded-lg border border-slate-200 bg-white cursor-text focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-none" />
+                <Button size="sm" disabled={!wa.text.trim()} onClick={() => sendWhatsApp(l)} className="w-full mt-1 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs">
+                  <Send className="w-3.5 h-3.5 mr-1" /> Send
+                </Button>
+              </div>
+            )}
             <p className="text-xs font-medium text-slate-700 bg-white p-2 rounded-lg border border-slate-200 mb-2 shadow-sm">
               {l.category} {l.category === "Half Day" ? `(${l.half_day_type})` : l.category === "Permission" ? `(${fmtPerm(l)})` : ""}
               <br />

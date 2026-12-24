@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { timeStr, shortDate } from "@/lib/format";
+import { timeStr, shortDate, todayIST } from "@/lib/format";
 import AttendanceMonthDialog from "@/components/AttendanceMonthDialog";
 import ManualChangeNote from "@/components/ManualChangeNote";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
@@ -116,7 +116,7 @@ function StaffAttendance() {
   const [range, setRange] = useState("month");
   const [month, setMonth] = useState("");
   const [view, setView] = useState("list");
-  const calMonth = month || new Date().toISOString().slice(0, 7);
+  const calMonth = month || todayIST().slice(0, 7);
 
   const load = async (r = range, m = month) => { const { data } = await api.get("/attendance/me", { params: m ? { month: m } : { range: r } }); setData(data); };
   useEffect(() => { load(); }, []);
@@ -139,7 +139,7 @@ function StaffAttendance() {
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100 flex-wrap gap-2">
           <h2 className="font-heading font-semibold text-slate-800">History</h2>
           <div className="flex flex-wrap items-center gap-2">
-          <input type="month" value={month} max={new Date().toISOString().slice(0, 7)} onChange={(e) => onMonth(e.target.value)} data-testid="att-month"
+          <input type="month" value={month} max={todayIST().slice(0, 7)} onChange={(e) => onMonth(e.target.value)} data-testid="att-month"
             className="h-8 rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-700" />
           <div className="flex gap-1 bg-slate-100 rounded-xl p-1">
             {[["list", List], ["calendar", CalendarDays]].map(([v, Icon]) => (
@@ -195,7 +195,7 @@ function AdminAttendance({ user }) {
   const [rows, setRows] = useState([]);
   const [depts, setDepts] = useState([]);
   const [locs, setLocs] = useState([]);
-  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [date, setDate] = useState(todayIST());
   const [dept, setDept] = useState("all");
   const [status, setStatus] = useState("all");
   const [locFilter, setLocFilter] = useState("all");

@@ -55,3 +55,6 @@ export function lateAfter(shift) {
 export function shiftLabel(s) {
   return `${s.name} (${fmtHM(s.start_time)} – ${fmtHM(s.end_time)})`;
 }
+
+// Today's date in India as YYYY-MM-DD
+export const todayIST = () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });

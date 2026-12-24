@@ -21,7 +21,7 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { shortDate } from "@/lib/format";
+import { shortDate, todayIST } from "@/lib/format";
 
 const TYPES = {
   note: { icon: FileText, label: "Note", tint: "bg-amber-50 text-amber-600" },
@@ -41,7 +41,7 @@ const uid = () => Math.random().toString(36).slice(2, 10);
 
 const blank = (type) => ({
   type, title: "", content: "", visibility: "private", status: "new", pinned: false,
-  reminder_date: new Date().toISOString().slice(0, 10), reminder_time: "09:00", repeat: "none",
+  reminder_date: todayIST(), reminder_time: "09:00", repeat: "none",
   checklist: type === "checklist" ? [{ id: uid(), text: "", done: false, reason: "" }] : [],
   table_data: type === "table" ? { columns: [{ key: uid(), name: "Name", type: "text" }, { key: uid(), name: "Amount", type: "number" }], rows: [] } : { columns: [], rows: [] },
   attachments: [],
@@ -309,8 +309,10 @@ function NoteEditor({ value, onChange, readOnly }) {
   const insertImg = async (e) => {
     const file = e.target.files[0]; if (!file) return;
     const fd = new FormData(); fd.append("file", file);
-    const { data } = await api.post("/myspace/upload", fd, { headers: { "Content-Type": "multipart/form-data" } });
-    document.execCommand("insertImage", false, data.data_url); onChange(ref.current.innerHTML);
+    try {
+      const { data } = await api.post("/myspace/upload", fd, { headers: { "Content-Type": "multipart/form-data" } });
+      document.execCommand("insertImage", false, data.data_url); onChange(ref.current.innerHTML);
+    } catch (err) { toast.error(apiErr(err.response?.data?.detail)); }
   };
   const btn = "p-2 rounded-lg hover:bg-slate-100 text-slate-600";
   return (

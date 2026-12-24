@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { money, dateStr, shortDate, shiftLabel, lateAfter, fmtHM } from "@/lib/format";
+import { money, dateStr, shortDate, shiftLabel, lateAfter, fmtHM, todayIST } from "@/lib/format";
 import { locationOptions } from "@/lib/locations";
 
 export default function EmployeeProfile() {
@@ -51,7 +51,7 @@ export default function EmployeeProfile() {
   useEffect(() => {
     if (!emp) return;
     (async () => {
-      const month = new Date().toISOString().slice(0, 7);
+      const month = todayIST().slice(0, 7);
       const [t, l, p] = await Promise.all([
         api.get("/tasks").catch(() => ({ data: [] })),
         api.get("/leaves").catch(() => ({ data: [] })),
@@ -97,14 +97,13 @@ export default function EmployeeProfile() {
 
   if (!emp) return <div className="h-64 flex items-center justify-center"><div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" /></div>;
   const isAdmin = user.role === "admin" || user.role === "admin_staff";
-  const canEdit = isAdmin || user.id === emp.user_id;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <button onClick={() => navigate("/staff")} className="flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-700"><ArrowLeft className="w-4 h-4" /> Back to Staff</button>
         <div className="flex items-center gap-3">
-          {canEdit && (
+          {isAdmin && (
             <Button variant="outline" onClick={handleEdit} className="rounded-xl border-slate-200 hover:bg-slate-50 h-9 px-4 text-slate-700">
               <Edit className="w-4 h-4 mr-1.5" /> Edit Staff
             </Button>
