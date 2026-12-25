@@ -50,7 +50,7 @@ export default function Signup() {
   const canSubmit = form.company_name && form.slug && form.admin_name && form.admin_email && form.password.length >= 8 && slugState?.available;
 
   return (
-    <div className="min-h-screen bg-[#F6F8FA] flex flex-col lg:flex-row">
+    <div className="min-h-[100dvh] bg-[#F6F8FA] flex flex-col lg:flex-row">
       <div className="hidden lg:flex lg:w-1/2 bg-slate-900 relative overflow-hidden p-14 flex-col justify-between">
         <div className="flex items-center gap-2 relative z-10">
           <div className="w-10 h-10 rounded-xl bg-emerald-500 flex items-center justify-center"><Clock className="w-6 h-6 text-white" /></div>

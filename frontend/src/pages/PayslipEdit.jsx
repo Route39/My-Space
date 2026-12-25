@@ -4,6 +4,8 @@ import { ArrowLeft, Save, Download, FileText, User, CalendarDays, Wallet, MinusC
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
 import api from "@/lib/api";
+import { saveFile } from "@/lib/saveFile";
+import LoadError from "@/components/LoadError";
 import { locationOptions } from "@/lib/locations";
 
 const LEFT = [["designation", "Designation"], ["department", "Department"], /* ["business_unit", "Business Unit"], */ ["joining_date", "Date of Joining"]];
@@ -43,14 +45,20 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
   const [e, setE] = useState({});
   const [printing, setPrinting] = useState(false);
   const [msg, setMsg] = useState("");
+  const [loadErr, setLoadErr] = useState(false);
+  const [locs, setLocs] = useState([]);
 
   const load = async () => {
-    const { data } = await api.get(`/payslip/${id}`);
+    setLoadErr(false);
+    const res = await api.get(`/payslip/${id}`).catch(() => null);
+    if (!res) { setLoadErr(true); if (autoPdf && onPdf && !autoDone.current) { autoDone.current = true; onPdf(null); } return; }
+    const { data } = res;
     setD(data); setE(data.employee || {});
     const pr = data.payroll; const a = n(pr.autos);
     setP({ ...pr, autos: a, incentive_base: Math.max(0, n(pr.incentive) - a * AUTO_RATE) });
   };
   useEffect(() => { load(); }, [id]); // eslint-disable-line
+  useEffect(() => { if (!readOnly) api.get("/locations").then((r) => setLocs(r.data || [])).catch(() => {}); }, [readOnly]);
   const pdfRef = useRef(null);
   const autoDone = useRef(false);
   useEffect(() => {
@@ -59,6 +67,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
     return () => clearTimeout(t);
   }, [d]); // eslint-disable-line
 
+  if (!d && loadErr) return <LoadError onRetry={load} />;
   if (!d) return <p className="p-6 text-slate-400">Loading...</p>;
 
   const edit = !readOnly && !printing;
@@ -72,7 +81,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
   const woff = manual ? n(p.weekly_off) : sundays;
   const extraDim = (() => { const m = String(p.month || ""); if (!/^\d{4}-\d{2}/.test(m)) return 0; return Math.max(0, new Date(+m.slice(0, 4), +m.slice(5, 7), 0).getDate() - 30); })();
   const d31 = 0; // 31-day month: 31st always paid
-  const lopDays = Math.max(0, wd - Math.max(0, present - extraDays));
+  const lopDays = Math.max(0, wd - present); // Sundays are not in present, so do not subtract them
   const lop = r2((n(p.salary) / dim) * lopDays);
   const extraDayPay = 0; // 31st-day pay removed
   const extraManual = !!p.extra_duty_manual;
@@ -95,7 +104,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
   const txt = (k) => edit && k === "location"
     ? <select value={e.location ?? ""} onChange={(ev) => setE({ ...e, location: ev.target.value })} className="w-full bg-white border border-emerald-200 rounded px-1.5 py-0.5 text-xs">
         <option value="">Select</option>
-        {locationOptions(e.location).map((l) => <option key={l} value={l}>{l}</option>)}
+        {locationOptions(locs, e.location).map((l) => <option key={l} value={l}>{l}</option>)}
       </select>
     : edit
     ? <input value={e[k] ?? ""} onChange={(ev) => setE({ ...e, [k]: ev.target.value })} className="w-full bg-white border border-emerald-200 rounded px-1.5 py-0.5 text-xs" />
@@ -117,7 +126,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
     try {
       const body = { employee: Object.fromEntries(EMP_KEYS.map((k) => [k, e[k] ?? ""])) };
       AMT_KEYS.forEach((k) => { body[k] = n(p[k]); });
-      body.incentive = incentiveTotal; body.incentive_base = incBase; body.autos = autos; body.mess = 0;
+      body.incentive = incentiveTotal; body.incentive_base = incBase; body.autos = autos;
       Object.assign(body, { att_manual: manual, lop, lop_days: lopDays, extra_duty: extraDuty, extra_duty_manual: extraManual, extra_duty_days: extraDays, extra_day: extraDayPay, extra_day_count: d31 });
       if (manual) Object.assign(body, { working_days: n(p.working_days), present_days: n(p.present_days), weekly_off: n(p.weekly_off) });
       await api.put(`/payroll/${id}/adjust`, body);
@@ -127,17 +136,21 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
   };
 
   const pdf = async () => {
+    try { await makePdf(); }
+    catch (err) { setPrinting(false); if (onPdf) onPdf(null); else setMsg("PDF failed. Try again."); }
+  };
+  const makePdf = async () => {
     setPrinting(true);
     await new Promise((r) => setTimeout(r, 150));
-    if (!ref.current) { setPrinting(false); return; }
-    const canvas = await html2canvas(ref.current, { scale: 2, backgroundColor: "#ffffff", useCORS: true, windowWidth: 1280 });
+    if (!ref.current) throw new Error("Payslip is not ready");
+    const canvas = await html2canvas(ref.current, { scale: autoPdf && window.innerWidth < 768 ? 1.5 : 2, backgroundColor: "#ffffff", useCORS: true, windowWidth: 1280 });
     setPrinting(false);
     const doc = new jsPDF("p", "mm", "a4");
     const r = Math.min(210 / canvas.width, 297 / canvas.height);
     doc.addImage(canvas.toDataURL("image/png"), "PNG", (210 - canvas.width * r) / 2, 0, canvas.width * r, canvas.height * r);
     const fname = `payslip-${e.employee_code}-${String(e.name || "").replace(/\s+/g, "_")}-${p.month}.pdf`;
     if (onPdf) return onPdf(doc.output("blob"), fname);
-    doc.save(fname);
+    await saveFile(doc.output("blob"), fname);
   };
 
   pdfRef.current = pdf;

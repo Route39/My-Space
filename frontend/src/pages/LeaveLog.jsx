@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import api from "@/lib/api";
+import LoadError from "@/components/LoadError";
 import { StatusBadge } from "@/components/common";
 
 const fmt = (v) => v ? new Date(v).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "—";
@@ -10,10 +11,13 @@ export default function LeaveLog() {
   const [tab, setTab] = useState("All");
   const [q, setQ] = useState("");
   const [loading, setLoading] = useState(true);
-  useEffect(() => { api.get("/leaves/log").then(({ data }) => setRows(data || [])).finally(() => setLoading(false)); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); setLoading(true); api.get("/leaves/log").then(({ data }) => setRows(data || [])).catch(() => setLoadErr(true)).finally(() => setLoading(false)); };
+  useEffect(() => { firstLoad(); }, []);
   const list = useMemo(() => rows.filter((l) => (tab === "All" || l.status === tab) &&
     (!q.trim() || (l.employee_name || "").toLowerCase().includes(q.trim().toLowerCase()))), [rows, tab, q]);
   const count = (s) => rows.filter((l) => s === "All" || l.status === s).length;
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
   return (
     <div className="space-y-5">
       <div>

@@ -5,7 +5,9 @@ import JSZip from "jszip";
 import PayslipEdit from "@/pages/PayslipEdit";
 import { RefreshCw, Wallet, TrendingUp, Users, Download, CheckCheck, Search } from "lucide-react";
 import { toast } from "sonner";
-import api from "@/lib/api";
+import api, { apiErr } from "@/lib/api";
+import LoadError from "@/components/LoadError";
+import { saveFile } from "@/lib/saveFile";
 import { Avatar } from "@/components/common";
 import { StatusBadge } from "@/components/common";
 import { EmptyState } from "@/components/ui-bits";
@@ -23,7 +25,12 @@ export default function Payroll() {
   const [busy, setBusy] = useState(false);
   const [q, setQ] = useState("");
 
-  const load = async () => { const { data } = await api.get("/payroll", { params: { month } }); setRows(data); };
+  const [loadErr, setLoadErr] = useState(false);
+  const load = async () => {
+    setLoadErr(false);
+    try { const { data } = await api.get("/payroll", { params: { month } }); setRows(data); }
+    catch (e) { setLoadErr(true); toast.error("Could not load. Check your internet and try again."); }
+  };
   useEffect(() => { load(); }, [month]);
 
   const generate = async () => {
@@ -32,7 +39,18 @@ export default function Payroll() {
     catch (e) { toast.error("Failed to generate"); }
     setBusy(false);
   };
-  const setStatus = async (id, status) => { await api.put(`/payroll/${id}/status`, { status }); toast.success(`Marked ${status}`); load(); };
+  const setStatus = async (id, status) => {
+    try { await api.put(`/payroll/${id}/status`, { status }); toast.success(`Marked ${status}`); load(); }
+    catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
+  };
+  // one failed payslip no longer stops the rest
+  const setAll = async (list, status) => {
+    let bad = 0;
+    for (const r of list) { try { await api.put(`/payroll/${r.id}/status`, { status }); } catch (e) { bad += 1; } }
+    if (bad) toast.error(`${bad} of ${list.length} payslips failed. Try again.`);
+    load();
+    return list.length - bad;
+  };
 
   const shown = rows.filter((r) => `${r.employee_name} ${r.employee_code}`.toLowerCase().includes(q.trim().toLowerCase()));
   const total = rows.reduce((s, r) => s + r.net, 0);
@@ -44,42 +62,48 @@ export default function Payroll() {
   const askConfirm = (msg) => new Promise((res) => setAsk({ msg, res }));
   const closeAsk = (v) => { ask?.res(v); setAsk(null); };
   const zipRef = useRef(null);
+  const pdfFailRef = useRef(0);
   const approveAll = async () => {
     if (!drafts.length) return toast.info("No Draft payslips");
     if (!(await askConfirm(`Approve ${drafts.length} Draft payslips?`))) return;
-    for (const r of drafts) await api.put(`/payroll/${r.id}/status`, { status: "Approved" });
-    toast.success(`${drafts.length} payslips approved`); load();
+    const ok = await setAll(drafts, "Approved");
+    if (ok) toast.success(`${ok} payslips approved`);
   };
   const unpaid = rows.filter((r) => r.status !== "Paid");
   const paidAll = async () => {
     if (!unpaid.length) return toast.info("All payslips are already Paid");
     if (!(await askConfirm(`Mark ${unpaid.length} payslips as Paid?`))) return;
-    for (const r of unpaid) await api.put(`/payroll/${r.id}/status`, { status: "Paid" });
-    toast.success(`${unpaid.length} payslips marked Paid`); load();
+    const ok = await setAll(unpaid, "Paid");
+    if (ok) toast.success(`${ok} payslips marked Paid`);
   };
   const unapproveAll = async () => {
     if (!approved.length) return toast.info("No Approved payslips");
     if (!(await askConfirm(`Move ${approved.length} Approved payslips back to Draft?`))) return;
-    for (const r of approved) await api.put(`/payroll/${r.id}/status`, { status: "Draft" });
-    toast.success(`${approved.length} payslips moved to Draft`); load();
+    const ok = await setAll(approved, "Draft");
+    if (ok) toast.success(`${ok} payslips moved to Draft`);
   };
   const downloadAll = () => {
     if (!approved.length) return toast.info("No Approved payslips");
     zipRef.current = new JSZip();
+    pdfFailRef.current = 0;
     setBulk({ ids: approved.map((r) => r.id), i: 0 });
   };
   const onBulkPdf = async (blob, name) => {
-    zipRef.current.file(name, blob);
+    if (blob) zipRef.current.file(name, blob); else pdfFailRef.current += 1;
     const next = bulk.i + 1;
     if (next < bulk.ids.length) return setBulk({ ...bulk, i: next });
+    const bad = pdfFailRef.current, ok = bulk.ids.length - bad;
+    if (bad) toast.error(`${bad} payslips could not be made. Download those one by one.`);
+    if (!ok) return setBulk(null);
     const out = await zipRef.current.generateAsync({ type: "blob" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(out); a.download = `${monthLabel}.zip`; a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    toast.success(`Downloaded ${bulk.ids.length} payslips`); setBulk(null);
+    setBulk(null);
+    try { if (await saveFile(out, `${monthLabel}.zip`)) toast.success(`Downloaded ${ok} payslips`); }
+    catch (e) { toast.error("Could not save the file. Try again."); }
   };
   const monthLabel = new Date(month + "-01").toLocaleDateString("en-IN", { timeZone: "UTC", month: "long", year: "numeric" });
 
+  // nothing loaded for this month yet: show Retry, not another month's payslips
+  if (loadErr && rows[0]?.month !== month) return <LoadError onRetry={load} />;
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">

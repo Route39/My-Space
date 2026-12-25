@@ -157,7 +157,7 @@ export default function CheckInCard({ today, shift, onChange, isOnLeaveToday }) 
     } catch (e) {
       const m = e.response?.data?.detail;
       if (m === "Already checked in" || m === "Already checked out") onChange && onChange();
-      toast.error(m || `Check-${mode} failed`);
+      toast.error(m || `Check-${selfie?.mode || "in"} failed`);
     } finally {
       closeSelfie();
     }

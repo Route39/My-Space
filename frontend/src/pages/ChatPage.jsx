@@ -3,6 +3,8 @@ import { useLocation, useNavigate } from "react-router-dom";
 import LeaveMsgText from "@/components/LeaveMsgText";
 import { MessageCircle, Send, Paperclip, FileText, MoreVertical, Trash2, Users, Settings } from "lucide-react";
 import api from "@/lib/api";
+import { toast } from "sonner";
+import { confirmBox } from "@/components/confirm";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar } from "@/components/common";
 import { format } from "date-fns";
@@ -25,6 +27,11 @@ export default function ChatPage() {
   const location = useLocation();
   const navigate = useNavigate();
 
+  const [showList, setShowList] = useState(true); // phones only
+  const listOnly = () => showListRef.current && window.innerWidth < 768;
+  const showListRef = useRef(true);
+  showListRef.current = showList;
+  const openChat = (id) => { setActiveChat(id); setShowList(false); };
   const messagesEndRef = useRef(null);
   const lastMsgTimesRef = useRef({});
   const activeChatRef = useRef(activeChat);
@@ -46,9 +53,9 @@ export default function ChatPage() {
 
   const fetchMessages = async () => {
     const currentChat = activeChatRef.current;
-    if (!currentChat) return;
+    if (!currentChat || listOnly()) return; // list is open: do not mark the chat as read
     try {
-      const { data } = await api.get(`/chat/messages?recipient_id=${activeChat}`);
+      const { data } = await api.get(`/chat/messages?recipient_id=${currentChat}`);
       // Prevent state updates if we switched chats while the request was pending
       if (activeChatRef.current !== currentChat) return;
 
@@ -114,7 +121,7 @@ export default function ChatPage() {
   };
 
   useEffect(() => {
-    const interval = setInterval(() => !document.hidden && refreshLists(), 5000);
+    const interval = setInterval(() => !document.hidden && refreshLists(), 15000);
     return () => clearInterval(interval);
   }, []);
 
@@ -123,7 +130,7 @@ export default function ChatPage() {
     fetchMessages();
     const interval = setInterval(() => !document.hidden && fetchMessages(), 4000);
     return () => clearInterval(interval);
-  }, [activeChat]);
+  }, [activeChat, showList]);
 
   // Load draft when switching chats
   useEffect(() => {
@@ -140,7 +147,7 @@ export default function ChatPage() {
     setText(val);
     setDrafts(prev => ({ ...prev, [activeChat]: val }));
 
-    if (activeChat === "group") {
+    if (activeChat === "group" || activeChat.startsWith("grp_")) {
       const lastWord = val.split(" ").pop();
       if (lastWord.startsWith("@")) {
         setMentionMode(true);
@@ -174,14 +181,14 @@ export default function ChatPage() {
   const sendFile = async (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
     if (!f || !activeChat) return;
-    if (f.size > 10 * 1024 * 1024) { alert("Max 10 MB"); return; }
+    if (f.size > 10 * 1024 * 1024) { toast.error("Max 10 MB"); return; }
     try {
       const fd = new FormData(); fd.append("file", f);
       const { data: up } = await api.post("/chat/upload", fd, { headers: { "Content-Type": "multipart/form-data" } });
       await api.post("/chat/messages", { message: "", recipient_id: activeChat, mentions: [], attachment_url: up.url, attachment_name: up.name, attachment_type: up.type });
       const { data } = await api.get(`/chat/messages?recipient_id=${activeChat}`);
       setMessages(data);
-    } catch (err) { alert(err?.response?.data?.detail || "Upload failed"); }
+    } catch (err) { toast.error(err?.response?.data?.detail || "Upload failed"); }
   };
 
   const send = async (e) => {
@@ -228,7 +235,7 @@ export default function ChatPage() {
   };
 
   const clearChat = async () => {
-    if (!window.confirm("Are you sure you want to clear your chat history for this conversation?")) return;
+    if (!(await confirmBox("Are you sure you want to clear your chat history for this conversation?"))) return;
     try {
       await api.delete(`/chat/clear?recipient_id=${activeChat}`);
       fetchMessages();
@@ -262,7 +269,7 @@ export default function ChatPage() {
   };
 
   const deleteGroup = async () => {
-    if (!window.confirm("Are you sure you want to permanently delete this group and all its messages?")) return;
+    if (!(await confirmBox("Are you sure you want to permanently delete this group and all its messages?"))) return;
     try {
       await api.delete(`/chat/groups/${editGroupId}`);
       setShowCreateGroup(false);
@@ -293,9 +300,9 @@ export default function ChatPage() {
   };
 
   return (
-    <div className="h-[calc(100vh-6rem)] bg-white rounded-2xl border border-slate-200 overflow-hidden flex shadow-sm">
+    <div className="h-[calc(100dvh-12.5rem)] md:h-[calc(100dvh-6rem)] bg-white rounded-2xl border border-slate-200 overflow-hidden flex shadow-sm">
       {/* Sidebar - Contacts List */}
-      <div className="w-1/3 md:w-80 border-r border-slate-200 flex flex-col bg-slate-50/50">
+      <div className={`${showList ? "flex" : "hidden"} md:flex w-full md:w-80 border-r border-slate-200 flex-col bg-slate-50/50`}>
         <div className="p-4 border-b border-slate-200 bg-white">
           <h2 className="font-heading font-bold text-xl text-slate-800">Chats</h2>
         </div>
@@ -315,7 +322,7 @@ export default function ChatPage() {
           {groups.map(g => (
             <div
               key={g.id}
-              onClick={() => setActiveChat(g.id)}
+              onClick={() => openChat(g.id)}
               className={`p-3 mx-2 rounded-xl flex items-center gap-3 cursor-pointer transition-colors ${activeChat === g.id ? "bg-emerald-50" : "hover:bg-slate-100"}`}
             >
               <div className="w-10 h-10 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-600 shrink-0">
@@ -340,7 +347,7 @@ export default function ChatPage() {
             return (
               <div
                 key={uid}
-                onClick={() => setActiveChat(uid)}
+                onClick={() => openChat(uid)}
                 className={`p-3 mx-2 rounded-xl flex items-center gap-3 cursor-pointer transition-colors ${activeChat === uid ? "bg-emerald-50" : "hover:bg-slate-100"}`}
               >
                 <div className="relative shrink-0">
@@ -361,10 +368,11 @@ export default function ChatPage() {
       </div>
 
       {/* Main Chat Area */}
-      <div className="flex-1 flex flex-col bg-[#F0F2F5] relative">
+      <div className={`${showList ? "hidden" : "flex"} md:flex flex-1 min-w-0 flex-col bg-[#F0F2F5] relative`}>
         {/* Chat Header */}
-        <div className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6 shrink-0 z-10">
-          <div className="flex items-center gap-4">
+        <div className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-3 md:px-6 shrink-0 z-10">
+          <div className="flex items-center gap-2 md:gap-4 min-w-0">
+            <button type="button" onClick={() => setShowList(true)} className="md:hidden px-2 py-1 text-xl text-slate-500" aria-label="Back to chats">←</button>
             {activeGroup ? (
               <div className="w-10 h-10 rounded-full bg-emerald-100 flex items-center justify-center text-emerald-600">
                 <Users size={20} />
@@ -448,7 +456,7 @@ export default function ChatPage() {
           {/* Mention Dropdown */}
           {mentionMode && (activeGroup || activeChat === "group") && (
             <div className="absolute bottom-full left-6 mb-2 bg-white border border-slate-200 rounded-xl shadow-lg max-h-48 overflow-y-auto w-64 z-20">
-              {staffList.filter(s => s.name.toLowerCase().includes(mentionQuery)).map(s => (
+              {staffList.filter(s => (!activeGroup || activeGroup.members.includes(s.user_id || s.id)) && s.name.toLowerCase().includes(mentionQuery)).map(s => (
                 <div
                   key={s.id}
                   onClick={() => insertMention(s)}
@@ -458,7 +466,7 @@ export default function ChatPage() {
                   <span className="text-sm font-medium text-slate-700">{s.name}</span>
                 </div>
               ))}
-              {staffList.filter(s => s.name.toLowerCase().includes(mentionQuery)).length === 0 && (
+              {staffList.filter(s => (!activeGroup || activeGroup.members.includes(s.user_id || s.id)) && s.name.toLowerCase().includes(mentionQuery)).length === 0 && (
                 <div className="px-4 py-3 text-sm text-slate-400 text-center">No staff found</div>
               )}
             </div>

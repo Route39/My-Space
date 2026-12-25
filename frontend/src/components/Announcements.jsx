@@ -2,6 +2,7 @@ import { useState, useRef } from "react";
 import { createPortal } from "react-dom";
 import { Megaphone, Plus, X, Image as ImageIcon, Link as LinkIcon, Trash2 } from "lucide-react";
 import api from "@/lib/api";
+import { confirmBox } from "@/components/confirm";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 
@@ -18,7 +19,7 @@ export default function AnnouncementsSection({ announcements = [], isAdmin, relo
   const [lightbox, setLightbox] = useState(null);
 
   const deleteAnn = async (id) => {
-    if (!window.confirm("Delete this announcement?")) return;
+    if (!(await confirmBox("Delete this announcement?"))) return;
     try {
       await api.delete(`/announcements/${id}`);
       toast.success("Deleted");

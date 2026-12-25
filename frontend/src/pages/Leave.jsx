@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Plus, Check, X } from "lucide-react";
 import { toast } from "sonner";
 import api, { apiErr } from "@/lib/api";
+import LoadError from "@/components/LoadError";
 import { useAuth } from "@/context/AuthContext";
 import { StatusBadge, Avatar } from "@/components/common";
 import { Button } from "@/components/ui/button";
@@ -14,7 +15,7 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { shortDate, dateStr } from "@/lib/format";
+import { shortDate, dateStr, timeStr } from "@/lib/format";
 import { DayPicker } from "react-day-picker";
 import "react-day-picker/dist/style.css";
 import { isWithinInterval, startOfDay, endOfDay, parseISO, format } from "date-fns";
@@ -63,7 +64,9 @@ function StaffLeave() {
     const { data: appData } = await api.get("/leaves/approved");
     setApprovedLeaves(appData);
   };
-  useEffect(() => { load(); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); load().catch(() => setLoadErr(true)); };
+  useEffect(() => { firstLoad(); }, []);
 
   const [permWarn, setPermWarn] = useState(false);
   const [permOk, setPermOk] = useState(false);
@@ -90,6 +93,16 @@ function StaffLeave() {
   const used = b ? b.used_casual + b.used_sick : 0;
   const pending = data.leaves.filter((l) => l.status === "Pending").length;
 
+  const overLimit = (() => {
+    if (!b || !form.from_date || form.category === "Permission" || !["Casual Leave", "Sick Leave"].includes(form.leave_type)) return false;
+    const ym = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }).slice(0, 7);
+    if (form.category === "Half Day") return form.from_date.startsWith(ym) && 0.5 > available;
+    let days = 0;
+    const d = new Date(form.from_date + "T00:00:00Z"), end = new Date((form.to_date || form.from_date) + "T00:00:00Z");
+    for (let i = 0; d <= end && i < 366; i++) { if (d.toISOString().startsWith(ym)) days += 1; d.setUTCDate(d.getUTCDate() + 1); }
+    return days > 0 && days > available;
+  })();
+
   // Check for conflicts
   const conflicts = approvedLeaves.filter(l => {
     try {
@@ -104,6 +117,7 @@ function StaffLeave() {
     } catch (e) { return false; }
   });
 
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">
@@ -158,6 +172,12 @@ function StaffLeave() {
                       <div><Label>Total Hours</Label><div className="rounded-xl mt-1 h-10 px-3 flex items-center border bg-slate-50 text-sm font-semibold">{(+form.permission_hours || +form.permission_minutes) ? fmtDur(form) : "—"}</div></div>
                     </div>
                   )}
+                </div>
+              )}
+
+              {overLimit && (
+                <div className="bg-red-50 border border-red-200 text-red-700 p-3 rounded-xl text-sm">
+                  You have {Math.max(0, available)} of {b.casual} leaves left this month. You can still apply, but this goes over the limit.
                 </div>
               )}
 
@@ -233,7 +253,9 @@ function ManagerLeave() {
     const { data: missed } = await api.get("/attendance/missed_checkouts").catch(() => ({ data: [] }));
     setMissedCheckouts(missed || []);
   };
-  useEffect(() => { load(); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); load().catch(() => setLoadErr(true)); };
+  useEffect(() => { firstLoad(); }, []);
 
   const [rowReason, setRowReason] = useState({});
   const [rowPP, setRowPP] = useState({});
@@ -258,14 +280,26 @@ function ManagerLeave() {
     } catch (e) { toast.error(e?.response?.data?.detail || "Postpone failed"); }
   };
   const act = async (id, action, reason = "") => {
-    await api.put(`/leaves/${id}/${action}`, { reason: (reason || "").trim() });
-    toast.success(action === "approve" ? "Leave approved" : "Leave rejected");
-    load();
+    try {
+      await api.put(`/leaves/${id}/${action}`, { reason: (reason || "").trim() });
+      toast.success(action === "approve" ? "Leave approved" : "Leave rejected");
+      load();
+    } catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
   };
 
   const pending = leaves.filter((l) => l.status === "Pending");
   const others = leaves.filter((l) => l.status !== "Pending");
+  // approved leaves per day, counted once instead of again for every calendar cell
+  const leaveDots = {};
+  others.forEach((l) => {
+    if (l.status !== "Approved") return;
+    try {
+      const d = startOfDay(parseISO(l.from_date)), end = startOfDay(parseISO(l.to_date || l.from_date));
+      for (let i = 0; d <= end && i < 366; i++) { const k = d.toDateString(); leaveDots[k] = (leaveDots[k] || 0) + 1; d.setDate(d.getDate() + 1); }
+    } catch (e) { /* bad date: no dot */ }
+  });
 
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
   return (
     <div className="space-y-6">
       <h1 className="font-heading text-3xl font-bold text-slate-900 tracking-tight">Leave Requests</h1>
@@ -383,20 +417,13 @@ function ManagerLeave() {
                 components={{
                   DayContent: (props) => {
                     const { date } = props;
-                    const leavesOnDate = others.filter((l) => {
-                      if (l.status !== "Approved") return false;
-                      try {
-                        const start = startOfDay(parseISO(l.from_date));
-                        const end = endOfDay(parseISO(l.to_date || l.from_date));
-                        return isWithinInterval(date, { start, end });
-                      } catch (e) { return false; }
-                    });
+                    const dots = Math.min(3, leaveDots[date.toDateString()] || 0);
 
                     return (
                       <div className="flex flex-col items-center justify-start h-full w-full relative pt-1">
                         <span className="text-sm">{date.getDate()}</span>
                         <div className="flex flex-wrap justify-center gap-0.5 mt-0.5">
-                          {leavesOnDate.slice(0, 3).map((l, i) => (
+                          {Array.from({ length: dots }, (_, i) => (
                             <div key={i} className="w-1.5 h-1.5 rounded-full bg-emerald-500"></div>
                           ))}
                         </div>
@@ -499,7 +526,7 @@ function ManagerLeave() {
                     </div>
                     <div className="text-right">
                       <p className="text-[10px] text-slate-400">Marked as</p>
-                      <p className="text-xs font-semibold text-red-600">18:30</p>
+                      <p className="text-xs font-semibold text-red-600">{timeStr(r.check_out)}</p>
                     </div>
                   </div>
                 ))}

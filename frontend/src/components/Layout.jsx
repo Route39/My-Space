@@ -30,7 +30,7 @@ const ALL_NAV = [
 
 const TITLES = {
   "/": "Dashboard", "/staff": "Staff", "/attendance": "Attendance", "/tasks": "Tasks",
-  "/leave": "Leave", "/chat": "Chat", "/payroll": "Payslip", "/payslip": "My Payslip", "/settings": "Settings", "/profile": "My Profile",
+  "/leave": "Leave", "/leave-log": "Leave Log", "/myspace": "My Space", "/chat": "Chat", "/payroll": "Payslip", "/payslip": "My Payslip", "/settings": "Settings", "/profile": "My Profile",
 };
 
 function NotificationBell() {
@@ -56,7 +56,7 @@ function NotificationBell() {
   };
   useEffect(() => { load(); const t = setInterval(() => !document.hidden && load(), 60000); return () => clearInterval(t); }, []);
   const unread = items.filter((i) => !i.read).length;
-  const markAll = async () => { await api.put("/notifications/read-all"); load(); };
+  const markAll = async () => { try { await api.put("/notifications/read-all"); load(); } catch (e) { toast.error("Could not update. Try again."); } };
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -116,7 +116,7 @@ function ReminderDaemon() {
     
     load();
     const t = setInterval(() => !document.hidden && load(), 30000); // check every 30s (paused when tab hidden)
-    return () => clearInterval(t);
+    return () => { clearInterval(t); audioRef.current?.pause(); };
   }, []);
 
   const snooze = async (id) => {
@@ -126,9 +126,11 @@ function ReminderDaemon() {
     }
     setActiveReminders(prev => prev.filter(r => r.id !== id));
     
-    await api.put(`/myspace/${id}/snooze`);
-    const { data } = await api.get("/myspace/active_reminders");
-    setActiveReminders(data);
+    try {
+      await api.put(`/myspace/${id}/snooze`);
+      const { data } = await api.get("/myspace/active_reminders");
+      setActiveReminders(data);
+    } catch (e) { toast.error("Could not update the reminder. Try again."); }
   };
 
   const dismiss = async (id) => {
@@ -138,9 +140,11 @@ function ReminderDaemon() {
     }
     setActiveReminders(prev => prev.filter(r => r.id !== id));
     
-    await api.put(`/myspace/${id}/dismiss`);
-    const { data } = await api.get("/myspace/active_reminders");
-    setActiveReminders(data);
+    try {
+      await api.put(`/myspace/${id}/dismiss`);
+      const { data } = await api.get("/myspace/active_reminders");
+      setActiveReminders(data);
+    } catch (e) { toast.error("Could not update the reminder. Try again."); }
   };
 
   if (activeReminders.length === 0) return null;
@@ -160,7 +164,7 @@ function ReminderDaemon() {
               {r.content && <p className="text-xs text-slate-500 mt-1 line-clamp-2">{r.content}</p>}
             </div>
           </div>
-          <div className="flex gap-2 mt-4 ml-13 pl-12">
+          <div className="flex gap-2 mt-4 pl-12">
             <Button onClick={() => dismiss(r.id)} className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs h-9">
               Open Now
             </Button>
@@ -401,6 +405,7 @@ export default function Layout({ children }) {
   const location = useLocation();
   const [collapsed, setCollapsed] = useState(localStorage.getItem("myspace_collapsed") === "1" || window.innerWidth < 1024);
   const [unreadChat, setUnreadChat] = useState(0);
+  const onChat = location.pathname.startsWith("/chat");
   const [moreOpen, setMoreOpen] = useState(false);
   const isFirstLoadRef = useRef(true);
   const prevUnreadTimeRef = useRef(0);
@@ -428,7 +433,7 @@ export default function Layout({ children }) {
         const newMsgTime = data.latest_time ? new Date(data.latest_time).getTime() : 0;
         
         // If there's a genuinely newer message, play the global sound
-        if (!isFirstLoadRef.current && newMsgTime > prevUnreadTimeRef.current && !location.pathname.startsWith("/chat")) {
+        if (!isFirstLoadRef.current && newMsgTime > prevUnreadTimeRef.current && !onChat) {
           window.playChatSound?.();
           toast("💬 New message", { description: "You have a new chat message." });
           
@@ -447,9 +452,15 @@ export default function Layout({ children }) {
       } catch (e) {}
     };
     fetchUnreadChat();
-    const t = setInterval(() => fetchUnreadChat(), 15000); // Poll every 15s (paused when tab hidden)
+    let last = Date.now();
+    // Every 15s; every 60s when the tab is hidden, so new-message alerts still come
+    const t = setInterval(() => {
+      if (document.hidden && Date.now() - last < 59000) return;
+      last = Date.now();
+      fetchUnreadChat();
+    }, 15000);
     return () => clearInterval(t);
-  }, [location.pathname]);
+  }, [onChat]);
 
   const nav = ALL_NAV.filter((n) => !(user.role === "admin_staff" && n.to === "/payslip")) /* 2nd Payslip hidden for Admin + Staff */.filter((n) => n.roles.includes(user.role) || user.role === "admin_staff");
   const roleLabel = { admin: "Admin", admin_staff: "Admin + Staff", team_leader: "Team Leader", staff: "Staff" }[user.role];
@@ -473,7 +484,7 @@ export default function Layout({ children }) {
   const pad = collapsed ? "md:pl-20" : "md:pl-64";
 
   return (
-    <div className="min-h-screen bg-[#F6F8FA]">
+    <div className="min-h-[100dvh] bg-[#F6F8FA]">
       <aside className={`hidden md:flex fixed inset-y-0 left-0 ${sw} bg-white border-r border-slate-200 flex-col z-30 transition-all duration-300`}>
         <div className={`px-5 py-6 flex items-center gap-2.5 ${collapsed ? "justify-center px-0" : ""}`}>
           <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-emerald-600 flex items-center justify-center shadow-lg shadow-emerald-500/25 shrink-0">

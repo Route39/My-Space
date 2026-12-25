@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Plus, Search, Mail, Phone, Calendar, ArrowRight, Users } from "lucide-react";
 import { toast } from "sonner";
 import api, { apiErr } from "@/lib/api";
+import LoadError from "@/components/LoadError";
 import { Avatar, StatusBadge } from "@/components/common";
 import { EmptyState } from "@/components/ui-bits";
 import { Button } from "@/components/ui/button";
@@ -47,7 +48,9 @@ export default function Staff() {
     setEmps(e.data); setDepts(d.data); setDesigs(dg.data); setShifts(s.data); setLocs(loc_res.data);
     const m = {}; att.data.forEach((r) => { m[r.employee_id] = r.status; }); setStatusMap(m);
   };
-  useEffect(() => { load(); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); load().catch(() => setLoadErr(true)); };
+  useEffect(() => { firstLoad(); }, []);
 
   const submit = async () => {
     setBusy(true);
@@ -78,6 +81,7 @@ export default function Staff() {
   const inactiveCount = emps.length - activeCount;
   const filtered = emps.filter((e) => (statusFilter === "all" || (statusFilter === "inactive" ? e.status === "Inactive" : e.status !== "Inactive")) && [e.name, e.employee_code, e.department, e.designation, e.location].join(" ").toLowerCase().includes(q.trim().toLowerCase()) && (locFilter === "all" || (e.location || "").toLowerCase() === locFilter.toLowerCase()) && (deptFilter === "all" || (e.department || "").toLowerCase() === deptFilter.toLowerCase()));
 
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">

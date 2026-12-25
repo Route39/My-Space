@@ -3,6 +3,7 @@ import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd";
 import { Plus, Calendar, MessageSquare, CheckSquare, X, KanbanSquare } from "lucide-react";
 import { toast } from "sonner";
 import api, { apiErr } from "@/lib/api";
+import LoadError from "@/components/LoadError";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar } from "@/components/common";
 import { MiniProgress, EmptyState } from "@/components/ui-bits";
@@ -34,7 +35,9 @@ export default function Tasks() {
   const [createOpen, setCreateOpen] = useState(false);
 
   const load = async () => { const { data } = await api.get("/tasks"); setTasks(data); };
-  useEffect(() => { load(); if (canCreate) api.get("/employees").then((r) => setEmps(r.data)); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); load().catch(() => setLoadErr(true)); if (canCreate) api.get("/employees").then((r) => setEmps(r.data)).catch(() => {}); };
+  useEffect(() => { firstLoad(); }, []);
 
   const onDragEnd = async (result) => {
     const { destination, draggableId, source } = result;
@@ -46,6 +49,7 @@ export default function Tasks() {
     catch (e) { toast.error("Failed to move task"); load(); }
   };
   const grouped = (col) => tasks.filter((t) => t.status === col);
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
 
   return (
     <div className="space-y-6">
@@ -76,8 +80,8 @@ export default function Tasks() {
                             <div ref={prov.innerRef} {...prov.draggableProps} {...prov.dragHandleProps} onClick={() => setActive(t)} data-testid={`task-card-${t.id}`}
                               className={`bg-white rounded-xl border p-3.5 cursor-pointer transition-all ${snap.isDragging ? "scale-[.97] shadow-xl rotate-1 border-emerald-200" : "border-slate-200 hover:border-slate-300 hover:shadow-sm"}`}>
                               <div className="flex items-center justify-between mb-2">
-                                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide ${PRIORITY[t.priority].chip}`}>
-                                  <span className={`w-1.5 h-1.5 rounded-full ${PRIORITY[t.priority].dot}`} />{t.priority}
+                                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide ${(PRIORITY[t.priority] || PRIORITY.Medium).chip}`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full ${(PRIORITY[t.priority] || PRIORITY.Medium).dot}`} />{t.priority}
                                 </span>
                                 {t.assignee_name && <Avatar name={t.assignee_name} size={24} />}
                               </div>
@@ -183,12 +187,13 @@ function TaskDetail({ task, setTask, onChange, canEdit, emps }) {
   });
   const [comment, setComment] = useState("");
   const [newItem, setNewItem] = useState("");
-  const refresh = async () => { const { data } = await api.get(`/tasks/${task.id}`); setT(data); onChange(); };
-  const toggle = async (itemId, done) => { await api.put(`/tasks/${t.id}/checklist`, { item_id: itemId, done }); refresh(); };
-  const addItem = async () => { if (!newItem.trim()) return; await api.post(`/tasks/${t.id}/checklist`, { text: newItem }); setNewItem(""); refresh(); };
-  const addComment = async () => { if (!comment.trim()) return; await api.post(`/tasks/${t.id}/comments`, { text: comment }); setComment(""); refresh(); };
-  const changeStatus = async (s) => { await api.put(`/tasks/${t.id}/status`, { status: s }); setT({ ...t, status: s }); onChange(); if (s === "completed") toast.success("Task completed 🎉"); };
-  const del = async () => { await api.delete(`/tasks/${t.id}`); toast.success("Task deleted"); setTask(null); onChange(); };
+  const run = async (fn) => { try { await fn(); } catch (e) { toast.error(apiErr(e.response?.data?.detail)); } };
+  const refresh = () => run(async () => { const { data } = await api.get(`/tasks/${task.id}`); setT(data); onChange(); });
+  const toggle = (itemId, done) => run(async () => { await api.put(`/tasks/${t.id}/checklist`, { item_id: itemId, done }); refresh(); });
+  const addItem = async () => { if (!newItem.trim()) return; run(async () => { await api.post(`/tasks/${t.id}/checklist`, { text: newItem }); setNewItem(""); refresh(); }); };
+  const addComment = async () => { if (!comment.trim()) return; run(async () => { await api.post(`/tasks/${t.id}/comments`, { text: comment }); setComment(""); refresh(); }); };
+  const changeStatus = (s) => run(async () => { await api.put(`/tasks/${t.id}/status`, { status: s }); setT({ ...t, status: s }); onChange(); if (s === "completed") toast.success("Task completed 🎉"); });
+  const del = () => run(async () => { await api.delete(`/tasks/${t.id}`); toast.success("Task deleted"); setTask(null); onChange(); });
   const saveEdit = async () => {
     setEditBusy(true);
     try {
@@ -234,7 +239,7 @@ function TaskDetail({ task, setTask, onChange, canEdit, emps }) {
           <>
             <DialogHeader>
               <div className="flex items-center justify-between w-full pr-6">
-                <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${PRIORITY[t.priority].chip}`}><span className={`w-1.5 h-1.5 rounded-full ${PRIORITY[t.priority].dot}`} />{t.priority}</span>
+                <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${(PRIORITY[t.priority] || PRIORITY.Medium).chip}`}><span className={`w-1.5 h-1.5 rounded-full ${(PRIORITY[t.priority] || PRIORITY.Medium).dot}`} />{t.priority}</span>
                 {canEdit && <Button variant="ghost" size="sm" onClick={() => setIsEditing(true)} className="h-7 text-xs px-2 text-emerald-600 hover:text-emerald-700 hover:bg-emerald-50">Edit Task</Button>}
               </div>
               <DialogTitle className="font-heading text-xl pt-1">{t.title}</DialogTitle>

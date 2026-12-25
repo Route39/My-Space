@@ -6,6 +6,7 @@ import api, { apiErr } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, StatusBadge } from "@/components/common";
 import { EmptyState } from "@/components/ui-bits";
+import LoadError from "@/components/LoadError";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,6 +21,7 @@ export default function EmployeeProfile() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [emp, setEmp] = useState(null);
+  const [loadErr, setLoadErr] = useState(false);
   const [tasks, setTasks] = useState([]);
   const [leaves, setLeaves] = useState([]);
   const [payroll, setPayroll] = useState([]);
@@ -35,7 +37,10 @@ export default function EmployeeProfile() {
   const [locs, setLocs] = useState([]);
 
   const load = async () => { 
-    const { data } = await api.get(`/employees/${id}`); 
+    setLoadErr(false);
+    const res = await api.get(`/employees/${id}`).catch(() => null);
+    if (!res) { setLoadErr(true); return; }
+    const { data } = res;
     setEmp(data); 
     setSalary(String(data.monthly_salary || ""));
     const [d, dg, s] = await Promise.all([
@@ -63,7 +68,10 @@ export default function EmployeeProfile() {
     })();
   }, [emp, id]);
 
-  const saveSalary = async () => { await api.put(`/employees/${id}/salary`, { monthly_salary: Number(salary) || 0, salary_type: "Monthly" }); toast.success("Salary updated"); load(); };
+  const saveSalary = async () => {
+    try { await api.put(`/employees/${id}/salary`, { monthly_salary: Number(salary) || 0, salary_type: "Monthly" }); toast.success("Salary updated"); load(); }
+    catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
+  };
 
   const handleEdit = () => {
     setForm({ ...emp, password: "" });
@@ -95,6 +103,7 @@ export default function EmployeeProfile() {
     setBusy(false);
   };
 
+  if (!emp && loadErr) return <LoadError onRetry={load} />;
   if (!emp) return <div className="h-64 flex items-center justify-center"><div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" /></div>;
   const isAdmin = user.role === "admin" || user.role === "admin_staff";
 

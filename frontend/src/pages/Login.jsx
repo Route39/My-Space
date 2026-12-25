@@ -35,7 +35,7 @@ export default function Login() {
 
 
   return (
-    <div className="min-h-screen bg-[#F6F8FA] flex flex-col lg:flex-row">
+    <div className="min-h-[100dvh] bg-[#F6F8FA] flex flex-col lg:flex-row">
       <div className="hidden lg:flex lg:w-1/2 relative overflow-hidden p-14 flex-col justify-between" style={{ backgroundColor: accent }}>
         <div className="flex items-center gap-2 relative z-10">
           <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center overflow-hidden">

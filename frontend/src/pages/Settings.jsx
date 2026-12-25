@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { Plus, Trash2, Save, Pencil, X, Check } from "lucide-react";
 import { toast } from "sonner";
 import api from "@/lib/api";
+import LoadError from "@/components/LoadError";
+import { confirmBox } from "@/components/confirm";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -29,7 +31,10 @@ export default function Settings() {
     ]);
     setCompany(c.data); setDepts(d.data); setDesigs(dg.data); setShifts(s.data); setLocs(loc_res.data);
   };
-  useEffect(() => { load(); }, []);
+  const [loadErr, setLoadErr] = useState(false);
+  const firstLoad = () => { setLoadErr(false); load().catch(() => setLoadErr(true)); };
+  useEffect(() => { firstLoad(); }, []);
+  const run = async (fn) => { try { await fn(); await load(); } catch (e) { toast.error(apiErr(e.response?.data?.detail)); } };
 
   const saveCompany = async () => {
     try {
@@ -41,12 +46,12 @@ export default function Settings() {
       toast.success("Company saved");
     } catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
   };
-  const addDept = async () => { if (!newDept.trim()) return; await api.post("/departments", { name: newDept }); setNewDept(""); load(); };
-  const delDept = async (id) => { await api.delete(`/departments/${id}`); load(); };
-  const addDesig = async () => { if (!newDesig.trim()) return; await api.post("/designations", { name: newDesig }); setNewDesig(""); load(); };
-  const delDesig = async (id) => { await api.delete(`/designations/${id}`); load(); };
-  const addLoc = async () => { if (!newLoc.trim()) return; await api.post("/locations", { name: newLoc }); setNewLoc(""); load(); };
-  const delLoc = async (id) => { await api.delete(`/locations/${id}`); load(); };
+  const addDept = async () => { if (!newDept.trim()) return; run(async () => { await api.post("/departments", { name: newDept }); setNewDept(""); }); };
+  const delDept = (id) => run(() => api.delete(`/departments/${id}`));
+  const addDesig = async () => { if (!newDesig.trim()) return; run(async () => { await api.post("/designations", { name: newDesig }); setNewDesig(""); }); };
+  const delDesig = (id) => run(() => api.delete(`/designations/${id}`));
+  const addLoc = async () => { if (!newLoc.trim()) return; run(async () => { await api.post("/locations", { name: newLoc }); setNewLoc(""); }); };
+  const delLoc = (id) => run(() => api.delete(`/locations/${id}`));
   const startEdit = (s) => { setEditId(s.id); setEditForm({ name: s.name, start_time: s.start_time, end_time: s.end_time, grace_minutes: s.grace_minutes ?? 10, auto_checkout_hours: s.auto_checkout_hours ?? 10 }); };
   const saveEdit = async () => {
     try {
@@ -55,7 +60,7 @@ export default function Settings() {
     } catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
   };
   const delShift = async (id) => {
-    if (!window.confirm("Delete this shift?")) return;
+    if (!(await confirmBox("Delete this shift?"))) return;
     try { await api.delete(`/shifts/${id}`); toast.success("Shift deleted"); load(); }
     catch (e) { toast.error(apiErr(e.response?.data?.detail)); }
   };
@@ -74,6 +79,7 @@ export default function Settings() {
     } catch (e) { toast.error(apiErr(e.response?.data?.detail) || "Could not save shift"); }
   };
 
+  if (loadErr) return <LoadError onRetry={firstLoad} />;
   if (!company) return null;
 
   return (
@@ -262,7 +268,7 @@ function OfficeLocations({ company, setCompany, locs, reload }) {
   };
 
   const deleteCity = async (loc) => {
-    if (!window.confirm(`Delete "${loc.name}" and all its office/hub geofences?`)) return;
+    if (!(await confirmBox(`Delete "${loc.name}" and all its office/hub geofences?`))) return;
     try {
       await api.delete(`/locations/${loc.id}`);
       toast.success(`"${loc.name}" deleted`);

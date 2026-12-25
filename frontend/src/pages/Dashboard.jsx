@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { Users, Clock3, ArrowRight, ListTodo, CheckCircle2, Wallet, Activity, Megaphone, Send, X, Trash2, Plus } from "lucide-react";
 import api from "@/lib/api";
+import { confirmBox } from "@/components/confirm";
+import LoadError from "@/components/LoadError";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, StatusBadge } from "@/components/common";
 import CheckInCard from "@/components/CheckInCard";
@@ -21,16 +23,19 @@ export default function Dashboard() {
   const { user, employee } = useAuth();
   const [data, setData] = useState(null);
   const [today, setToday] = useState(null);
+  const [loadErr, setLoadErr] = useState(false);
   const [shift, setShift] = useState(null);
   const [announcements, setAnnouncements] = useState([]);
   const [activeNotices, setActiveNotices] = useState([]);
   const navigate = useNavigate();
 
   const load = async () => {
+    setLoadErr(false);
     const [d, att] = await Promise.all([
-      api.get("/dashboard"), 
+      api.get("/dashboard").catch(() => null),
       api.get("/attendance/me", { params: { range: "today" } }).catch(() => null)
     ]);
+    if (!d) { setLoadErr(true); return; }
     setData(d.data); 
     if (att) setToday(att.data.today);
     else api.get("/attendance/me", { params: { range: "today" } }).then((r) => setToday(r.data.today)).catch(() => {});
@@ -45,9 +50,10 @@ export default function Dashboard() {
   };
   useEffect(() => {
     load();
-    if (employee?.shift_id) api.get("/shifts").then((r) => setShift(r.data.find((s) => s.id === employee.shift_id) || null));
+    if (employee?.shift_id) api.get("/shifts").then((r) => setShift(r.data.find((s) => s.id === employee.shift_id) || null)).catch(() => {});
   }, [employee]);
 
+  if (!data && loadErr) return <LoadError onRetry={load} />;
   if (!data)
     return (
       <div className="space-y-6">
@@ -231,7 +237,7 @@ function ActiveNoticeBanner({ notices, isAdmin, reload }) {
   };
 
   const remove = async (id) => {
-    if(!window.confirm("Remove notice?")) return;
+    if(!(await confirmBox("Remove notice?"))) return;
     try { await api.delete(`/notices/${id}`); reload(); } catch(e){}
   };
 

@@ -8,6 +8,8 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import api, { apiErr } from "@/lib/api";
+import { saveFile } from "@/lib/saveFile";
+import { confirmBox } from "@/components/confirm";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -70,7 +72,7 @@ export default function MySpace() {
   const recent = items.filter((i) => !i.pinned);
 
   const togglePin = async (e, item) => { e.stopPropagation(); await api.put(`/myspace/${item.id}/pin`); load(); };
-  const remove = async (e, item) => { e.stopPropagation(); if (!window.confirm("Delete this item?")) return; await api.delete(`/myspace/${item.id}`); toast.success("Deleted"); load(); };
+  const remove = async (e, item) => { e.stopPropagation(); if (!(await confirmBox("Delete this item?"))) return; await api.delete(`/myspace/${item.id}`); toast.success("Deleted"); load(); };
 
   const onDragEnd = async (result) => {
     const { destination, draggableId, source } = result;
@@ -305,7 +307,23 @@ function NoteEditor({ value, onChange, readOnly }) {
   const ref = useRef(null);
   useEffect(() => { if (ref.current && ref.current.innerHTML !== value) ref.current.innerHTML = value || ""; }, []);
   const cmd = (c, v = null) => { document.execCommand(c, false, v); ref.current.focus(); onChange(ref.current.innerHTML); };
-  const addLink = () => { const url = window.prompt("Link URL"); if (url) cmd("createLink", url); };
+  const [link, setLink] = useState(null); // null = link box closed
+  const rangeRef = useRef(null);
+  const addLink = () => {
+    const sel = window.getSelection(); // remember the selected text; typing the link clears it
+    rangeRef.current = sel.rangeCount && ref.current.contains(sel.anchorNode) ? sel.getRangeAt(0).cloneRange() : null;
+    setLink("");
+  };
+  const applyLink = () => {
+    const url = (link || "").trim();
+    setLink(null);
+    if (!url) return;
+    ref.current.focus();
+    let r = rangeRef.current;
+    if (!r) { r = document.createRange(); r.selectNodeContents(ref.current); r.collapse(false); }
+    const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+    cmd("createLink", url);
+  };
   const insertImg = async (e) => {
     const file = e.target.files[0]; if (!file) return;
     const fd = new FormData(); fd.append("file", file);
@@ -326,6 +344,13 @@ function NoteEditor({ value, onChange, readOnly }) {
         <button type="button" className={btn} onClick={addLink}><Link2 className="w-4 h-4" /></button>
         <label className={`${btn} cursor-pointer`}><ImageIcon className="w-4 h-4" /><input type="file" accept="image/*" className="hidden" onChange={insertImg} /></label>
       </div>
+      {link !== null && (
+        <div className="flex items-center gap-2 border-b border-slate-100 px-2 py-1.5">
+          <Input autoFocus value={link} onChange={(e) => setLink(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); applyLink(); } }} placeholder="Link URL" data-testid="note-link" className="rounded-xl h-9" />
+          <Button type="button" onClick={applyLink} className="rounded-xl h-9 bg-emerald-600 hover:bg-emerald-700">Add</Button>
+          <Button type="button" variant="outline" onClick={() => setLink(null)} className="rounded-xl h-9">Cancel</Button>
+        </div>
+      )}
       <div ref={ref} contentEditable={!readOnly} data-testid="note-body" onInput={(e) => onChange(e.currentTarget.innerHTML)}
         className="min-h-[160px] max-h-[320px] overflow-y-auto p-3 text-sm text-slate-700 focus:outline-none prose-sm [&_h3]:font-semibold [&_h3]:text-base [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:text-emerald-600 [&_img]:max-w-full [&_img]:rounded-lg [&_img]:my-2" />
     </div>
@@ -460,8 +485,8 @@ function Attachments({ value, onChange, label }) {
     e.target.value = "";
   };
   const view = async (a) => {
-    const { data } = await api.get(`/myspace/file/${a.file_id}`);
-    const link = document.createElement("a"); link.href = data.data_url; link.download = a.name; link.click();
+    try { const { data } = await api.get(`/myspace/file/${a.file_id}`); await saveFile(data.data_url, a.name); }
+    catch (e) { toast.error("Could not open the file. Try again."); }
   };
   const isImg = (t) => (t || "").startsWith("image/");
   const [previews, setPreviews] = useState({});

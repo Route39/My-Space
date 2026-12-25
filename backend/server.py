@@ -1,3 +1,4 @@
+import asyncio
 import calendar
 from dotenv import load_dotenv
 from pathlib import Path
@@ -541,7 +542,7 @@ async def create_organization(name, slug, admin_name, admin_email, password,
         "shift_id": shift_id, "location": "", "status": "Active",
     })
     await db.users.insert_one({
-        "id": user_id, "org_id": org_id, "email": admin_email, "password_hash": hash_password(password),
+        "id": user_id, "org_id": org_id, "email": admin_email, "password_hash": await asyncio.to_thread(hash_password, password),
         "name": admin_name, "role": "admin", "employee_id_ref": emp_id, "created_at": now_utc().isoformat(),
     })
     await db.leave_balances.insert_one({"id": uid(), "org_id": org_id, "employee_id": emp_id,
@@ -623,6 +624,8 @@ async def slug_available(slug: str):
 
 @api.post("/onboarding/signup")
 async def signup(body: SignupIn):
+    if len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     slug = validate_slug(body.slug)
     if len(body.password or "") < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
@@ -661,7 +664,7 @@ async def login(body: LoginIn):
     _d = _re.sub(r"\D", "", username)[-10:]
     _ph = [username] + ([_d, "+91" + _d, "91" + _d, "+91 " + _d] if len(_d) == 10 else [])
     user = await db.users.find_one({"$or": [{"email": username}, {"phone": {"$in": _ph}}]})
-    if not user or not verify_password(body.password, user["password_hash"]):
+    if not user or not await asyncio.to_thread(verify_password, body.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid mobile number or password")
     if user["role"] != "super_admin":
         company = await db.companies.find_one({"id": user.get("org_id")})
@@ -926,6 +929,23 @@ async def addr_from_latlng(lat, lng):
         return None
 
 
+_address_tasks = set()
+
+
+def save_address_later(att_id: str, field: str, lat, lng):
+    """Look up the address after the check-in/check-out is saved, so staff do not wait for it."""
+    async def run():
+        try:
+            addr = await addr_from_latlng(lat, lng)
+            if addr:
+                await db.attendance.update_one({"id": att_id}, {"$set": {field: addr}})
+        except Exception as e:
+            logging.error(f"Saving {field} failed: {e}")
+    t = asyncio.create_task(run())
+    _address_tasks.add(t)
+    t.add_done_callback(_address_tasks.discard)
+
+
 @api.post("/locations/reverse")
 async def reverse_geocode(body: ReverseGeocodeIn, user: dict = Depends(require_roles("admin"))):
     import httpx
@@ -1156,10 +1176,18 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
     }
     if not body.password or len(body.password) < 8:
         raise HTTPException(400, "Password (min 8 characters) is required")
-    await db.employees.insert_one(emp)
+    for attempt in range(5):
+        try:
+            await db.employees.insert_one(emp)
+            break
+        except DuplicateKeyError:
+            if attempt == 4:
+                raise HTTPException(status_code=409, detail="Could not create an employee code. Please try again.")
+            emp.pop("_id", None)
+            emp["employee_code"] = await next_emp_code(user["org_id"], body.phone)
     await db.users.insert_one({
         "id": user_id, "org_id": user["org_id"], "email": email, "phone": body.phone,
-        "password_hash": hash_password(body.password),
+        "password_hash": await asyncio.to_thread(hash_password, body.password),
         "name": body.name, "role": body.role, "employee_id_ref": emp_id,
         "created_at": now_utc().isoformat(),
     })
@@ -1188,6 +1216,8 @@ async def get_employee(emp_id: str, user: dict = Depends(get_current_user)):
 
 @api.put("/employees/{emp_id}")
 async def update_employee(emp_id: str, body: EmployeeIn, user: dict = Depends(require_roles("admin"))):
+    if body.password and len(body.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
     existing = await db.employees.find_one({"id": emp_id, "org_id": user["org_id"]}, {"_id": 0})
     if not existing:
         raise HTTPException(status_code=404, detail="Not found")
@@ -1208,7 +1238,7 @@ async def update_employee(emp_id: str, body: EmployeeIn, user: dict = Depends(re
     
     user_upd = {"email": email, "phone": body.phone, "name": body.name}
     if body.password:
-        user_upd["password_hash"] = hash_password(body.password)
+        user_upd["password_hash"] = await asyncio.to_thread(hash_password, body.password)
     if "role" in body.model_fields_set and body.role:
         user_upd["role"] = body.role
         
@@ -1280,6 +1310,18 @@ async def delete_employee(emp_id: str, user: dict = Depends(require_roles("admin
         raise HTTPException(status_code=404, detail="Not found")
         
     await remember_emp_code(user["org_id"], existing.get("phone"), existing.get("employee_code"))
+    old_users = [u["id"] for u in await db.users.find({"employee_id_ref": emp_id}, {"_id": 0, "id": 1}).to_list(None)]
+    selfies = []
+    for a in await db.attendance.find({"employee_id": emp_id}, {"_id": 0, "check_in_selfie_id": 1, "check_out_selfie_id": 1}).to_list(None):
+        selfies += [x for x in (a.get("check_in_selfie_id"), a.get("check_out_selfie_id")) if x]
+    if selfies:
+        await db.selfies.delete_many({"id": {"$in": selfies}})
+    if old_users:
+        for c in ("notifications", "push_subscriptions", "reminder_devices"):
+            await db[c].delete_many({"user_id": {"$in": old_users}})
+        await db.chat_groups.update_many({"members": {"$in": old_users}}, {"$pull": {"members": {"$in": old_users}}})
+    await db.leave_balances.delete_many({"employee_id": emp_id})
+    await db.tasks.update_many({"org_id": user["org_id"], "assignee_id": emp_id}, {"$set": {"assignee_id": None}})
     await db.employees.delete_one({"id": emp_id})
     await db.users.delete_one({"employee_id_ref": emp_id})
     await db.attendance.delete_many({"employee_id": emp_id})
@@ -1304,7 +1346,7 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
     if body.password:
         if len(body.password) < 8:
             raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-        updates["password_hash"] = hash_password(body.password)
+        updates["password_hash"] = await asyncio.to_thread(hash_password, body.password)
         
     if body.phone:
         emp = await get_employee_for_user(user)
@@ -1355,14 +1397,15 @@ class ChangePasswordIn(BaseModel):
 async def change_password(body: ChangePasswordIn, user: dict = Depends(get_current_user)):
     full = await db.users.find_one({"id": user["id"]})
     # 400 (not 401) so the frontend does not treat it as an expired session
-    if not full or not verify_password(body.current_password or "", full.get("password_hash") or ""):
+    if not full or not await asyncio.to_thread(verify_password, body.current_password or "", full.get("password_hash") or ""):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     if len(body.new_password or "") < 8:
         raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
     if body.current_password == body.new_password:
         raise HTTPException(status_code=400, detail="New password must be different")
     version = full.get("token_version", 0) + 1
-    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": hash_password(body.new_password), "token_version": version}})
+    new_hash = await asyncio.to_thread(hash_password, body.new_password)
+    await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": new_hash, "token_version": version}})
     return {"ok": True, "token": create_token(user["id"], user["email"], user["role"], user.get("org_id"), version)}
 
 
@@ -1375,7 +1418,7 @@ async def delete_my_account(body: DeleteAccountIn, user: dict = Depends(get_curr
     """Self-service account deletion (Google Play requirement). Requires the account password."""
     full = await db.users.find_one({"id": user["id"]})
     # NOTE: wrong password returns 400 (not 401) so the frontend does not treat it as an expired session.
-    if not full or not verify_password(body.password or "", full.get("password_hash") or ""):
+    if not full or not await asyncio.to_thread(verify_password, body.password or "", full.get("password_hash") or ""):
         raise HTTPException(status_code=400, detail="Incorrect password")
     if user.get("role") == "super_admin":
         raise HTTPException(status_code=403, detail="Platform accounts cannot be deleted here. Please contact support.")
@@ -1392,12 +1435,21 @@ async def delete_my_account(body: DeleteAccountIn, user: dict = Depends(get_curr
         emp_id = emp["id"]
         await remember_emp_code(user["org_id"], emp.get("phone"), emp.get("employee_code"))
         # Same data removed when an admin deletes a staff member
+        selfies = []
+        for r in await db.attendance.find({"employee_id": emp_id}, {"_id": 0, "check_in_selfie_id": 1, "check_out_selfie_id": 1}).to_list(None):
+            selfies += [x for x in (r.get("check_in_selfie_id"), r.get("check_out_selfie_id")) if x]
+        if selfies:
+            await db.selfies.delete_many({"id": {"$in": selfies}})
+        await db.tasks.update_many({"org_id": user["org_id"], "assignee_id": emp_id}, {"$set": {"assignee_id": None}})
         await db.employees.delete_one({"id": emp_id})
         await db.attendance.delete_many({"employee_id": emp_id})
         await db.leaves.delete_many({"employee_id": emp_id})
         await db.payroll.delete_many({"employee_id": emp_id})
         await db.leave_balances.delete_many({"employee_id": emp_id})
     await db.notifications.delete_many({"user_id": user["id"]})
+    for c in ("push_subscriptions", "reminder_devices"):
+        await db[c].delete_many({"user_id": user["id"]})
+    await db.chat_groups.update_many({"members": user["id"]}, {"$pull": {"members": user["id"]}})
     await db.users.delete_one({"id": user["id"]})
     return {"message": "Account deleted", "id": user["id"]}
 
@@ -1548,7 +1600,6 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         raise HTTPException(status_code=400, detail="Please allow location access to check in (required for Work from Home).")
     if body is not None and body.lat is not None and body.lng is not None:
         geo.setdefault("check_in_lat", body.lat); geo.setdefault("check_in_lng", body.lng)
-        geo["check_in_address"] = await addr_from_latlng(body.lat, body.lng)
     shift = await db.shifts.find_one({"id": emp.get("shift_id")}, {"_id": 0}) if emp.get("shift_id") else None
     if is_ops and body and body.selfie:
         selfie_id = uid()
@@ -1557,12 +1608,12 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         await db.selfies.insert_one({"id": selfie_id, "image": body.selfie})
         geo["check_in_selfie_id"] = selfie_id
     # Approved 1st-half leave today -> late is counted from 13:30 instead of shift start
-    hd_leave = await db.leaves.find_one({"employee_id": emp["id"], "status": "Approved", "from_date": today,
+    hd_leave = await db.leaves.find_one({"category": "Half Day", "employee_id": emp["id"], "status": "Approved", "from_date": today,
                                          "half_day_type": {"$regex": "1st|first", "$options": "i"}}, {"_id": 0, "id": 1})
     if hd_leave:
         shift = {**(shift or {}), "start_time": FIRST_HALF_LEAVE_START}
     # Approved half-day leave today (1st or 2nd half) -> the day is Half Day
-    hd_any = await db.leaves.find_one({"employee_id": emp["id"], "status": "Approved", "from_date": today,
+    hd_any = await db.leaves.find_one({"category": "Half Day", "employee_id": emp["id"], "status": "Approved", "from_date": today,
                                        "half_day_type": {"$regex": "1st|first|2nd|second", "$options": "i"}}, {"_id": 0, "id": 1})
     ci = now_ist().isoformat()
     status = compute_status(ci, shift)
@@ -1612,6 +1663,8 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
         except DuplicateKeyError:
             raise HTTPException(status_code=400, detail="Already checked in")
         doc.pop("_id", None)
+    if body is not None and body.lat is not None and body.lng is not None:
+        save_address_later(doc["id"], "check_in_address", body.lat, body.lng)
     doc["late_count_month"] = late_count
     doc["late_excuses_left"] = max(0, late_limit - late_count) if late_checkin else None
 
@@ -1722,6 +1775,34 @@ async def push_subscribe(body: PushSubIn, user: dict = Depends(get_current_user)
     return {"ok": True}
 
 
+async def employees_by_id(rows: list) -> dict:
+    ids = list({r["employee_id"] for r in rows})
+    if not ids:
+        return {}
+    return {e["id"]: e for e in await db.employees.find({"id": {"$in": ids}}, {"_id": 0}).to_list(None)}
+
+
+def ops_prompt_due(rows: list, now) -> list:
+    prompts = [(r, ops_prompt_time(datetime.fromisoformat(r["check_in"]))) for r in rows]
+    return [r for r, p in prompts if p and now >= p]
+
+
+async def ops_devices(emps: dict, coll, extra: dict) -> dict:
+    """Push devices of Operations staff by employee id, loaded together instead of one by one."""
+    ops = [e for e in emps.values() if (e.get("department") or "").strip().lower() == "operations"]
+    if not ops:
+        return {}
+    users = await db.users.find({"$or": [{"employee_id_ref": {"$in": [e["id"] for e in ops]}},
+                                         {"id": {"$in": [e["user_id"] for e in ops if e.get("user_id")]}}]},
+                                {"_id": 0, "id": 1, "employee_id_ref": 1}).to_list(None)
+    by_ref = {u["employee_id_ref"]: u["id"] for u in users if u.get("employee_id_ref")}
+    by_id = {u["id"]: u["id"] for u in users}
+    devs = {}
+    for d in await coll.find({"user_id": {"$in": list(by_id)}, **extra}).to_list(None):
+        devs.setdefault(d["user_id"], []).append(d)
+    return {e["id"]: devs.get(by_ref.get(e["id"]) or by_id.get(e.get("user_id")), []) for e in ops}
+
+
 async def send_still_working_pushes():
     private_key = os.environ.get("VAPID_PRIVATE_KEY")
     if not private_key:
@@ -1732,15 +1813,17 @@ async def send_still_working_pushes():
     now = now_ist()
     rows = await db.attendance.find({"date": today_str(), "check_out": None, "check_in": {"$ne": None},
                                      "still_working_answer": None, "still_working_push_sent": None}).to_list(5000)
+    rows = ops_prompt_due(rows, now)
+    emps = await employees_by_id(rows)
+    emp_subs = await ops_devices(emps, db.push_subscriptions, {})
     for r in rows:
         prompt = ops_prompt_time(datetime.fromisoformat(r["check_in"]))
         if not prompt or now < prompt:
             continue
-        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        emp = emps.get(r["employee_id"])
         if not emp or (emp.get("department") or "").strip().lower() != "operations":
             continue
-        u = await db.users.find_one({"employee_id_ref": emp["id"]}) or await db.users.find_one({"id": emp.get("user_id")})
-        subs = await db.push_subscriptions.find({"user_id": u["id"]}).to_list(20) if u else []
+        subs = emp_subs.get(emp["id"], [])
         if not subs:
             continue
         # claim the record first so the same reminder is never sent twice
@@ -1887,15 +1970,17 @@ async def send_still_working_fcm():
     now = now_ist()
     rows = await db.attendance.find({"date": today_str(), "check_out": None, "check_in": {"$ne": None},
                                      "still_working_answer": None, "still_working_fcm_sent": None}).to_list(5000)
+    rows = ops_prompt_due(rows, now)
+    emps = await employees_by_id(rows)
+    emp_devs = await ops_devices(emps, db.reminder_devices, {"fcm_token": {"$exists": True}})
     for r in rows:
         prompt = ops_prompt_time(datetime.fromisoformat(r["check_in"]))
         if not prompt or now < prompt:
             continue
-        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        emp = emps.get(r["employee_id"])
         if not emp or (emp.get("department") or "").strip().lower() != "operations":
             continue
-        u = await db.users.find_one({"employee_id_ref": emp["id"]}) or await db.users.find_one({"id": emp.get("user_id")})
-        devs = await db.reminder_devices.find({"user_id": u["id"], "fcm_token": {"$exists": True}}).to_list(20) if u else []
+        devs = emp_devs.get(emp["id"], [])
         if not devs:
             continue
         # claim the record first so the same push is never sent twice
@@ -1947,11 +2032,13 @@ async def send_checkout_reminders():
     yday = (now - timedelta(days=1)).date().isoformat()
     rows = await db.attendance.find({"date": {"$in": [today_str(), yday]}, "check_out": None,
                                      "check_in": {"$ne": None}}).to_list(5000)
+    emps = await employees_by_id(rows)
+    shifts = {x["id"]: x for x in await db.shifts.find({}, {"_id": 0}).to_list(None) if x.get("id")}
     for r in rows:
-        emp = await db.employees.find_one({"id": r["employee_id"]}, {"_id": 0})
+        emp = emps.get(r["employee_id"])
         if not emp or (emp.get("status") or "Active") != "Active" or not emp.get("shift_id"):
             continue
-        shift = await db.shifts.find_one({"id": emp["shift_id"]}, {"_id": 0})
+        shift = shifts.get(emp["shift_id"])
         if not shift or not shift.get("end_time"):
             continue
         ci = _ist_naive(datetime.fromisoformat(r["check_in"]))
@@ -2095,7 +2182,7 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
         if len(body.selfie) > 3_000_000:
             raise HTTPException(status_code=400, detail="Photo is too large. Please retake.")
     if body and body.lat is not None and body.lng is not None:
-        update.update(check_out_lat=body.lat, check_out_lng=body.lng, check_out_address=await addr_from_latlng(body.lat, body.lng))
+        update.update(check_out_lat=body.lat, check_out_lng=body.lng)
     if not is_ops and now >= ops_close_time(att, limit, is_ops):  # forgot to checkout earlier -> cap (not for Operations)
         now = limit
         update["auto_checkout"] = True
@@ -2113,6 +2200,8 @@ async def checkout(body: Optional[CheckInIn] = None, user: dict = Depends(get_cu
     hrs = hours_between(att["check_in"], co)
     update.update({"check_out": co, "hours": hrs})
     await db.attendance.update_one({"id": att["id"]}, {"$set": update})
+    if body is not None and body.lat is not None and body.lng is not None:
+        save_address_later(att["id"], "check_out_address", body.lat, body.lng)
     await log_activity(user["org_id"], f"{emp['name']} checked out")
     return await db.attendance.find_one({"id": att["id"]}, {"_id": 0})
 
@@ -2145,7 +2234,7 @@ async def auto_fix_missing_checkouts(emp_id: Optional[str] = None, org_id: Optio
             ci_dt = datetime.fromisoformat(r["check_in"])
             co_dt = ci_dt + timedelta(hours=shift_auto_hours(shift))
             # 2nd-half leave day -> auto checkout at 13:30, no forgot-checkout penalty
-            second_half = await db.leaves.find_one({"employee_id": eid, "status": "Approved", "from_date": r["date"],
+            second_half = await db.leaves.find_one({"category": "Half Day", "employee_id": eid, "status": "Approved", "from_date": r["date"],
                                                     "half_day_type": {"$regex": "2nd|second", "$options": "i"}}, {"_id": 0, "id": 1})
             if second_half:
                 half_end = ci_dt.replace(hour=13, minute=30, second=0, microsecond=0)
@@ -2208,7 +2297,6 @@ async def auto_checkout_loop():
 
 @api.get("/attendance/missed_checkouts")
 async def get_missed_checkouts(user: dict = Depends(require_roles("admin", "team_leader"))):
-    await auto_fix_missing_checkouts(org_id=user["org_id"])
     records = await db.attendance.find({"org_id": user["org_id"], "auto_checkout": True}).sort("date", -1).to_list(100)
     emp_ids = list({r["employee_id"] for r in records})
     names = {e["id"]: e.get("name") async for e in db.employees.find({"id": {"$in": emp_ids}}, {"_id": 0, "id": 1, "name": 1})}
@@ -2222,7 +2310,6 @@ async def my_attendance(range: str = "month", month: Optional[str] = None, user:
     if not emp:
         return {"today": None, "history": []}
     
-    await auto_fix_missing_checkouts(emp_id=emp["id"])
     
     today = now_ist().date()
     if range == "today":
@@ -2248,7 +2335,6 @@ async def my_attendance(range: str = "month", month: Optional[str] = None, user:
 async def all_attendance(date: Optional[str] = None, department: Optional[str] = None,
                          status: Optional[str] = None, location: Optional[str] = None,
                          user: dict = Depends(require_roles("admin", "team_leader"))):
-    await auto_fix_missing_checkouts(org_id=user["org_id"])
     
     d = date or today_str()
     emps = [e for e in await list_employees(user) if e.get("status") != "Inactive"]
@@ -2516,6 +2602,8 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="No employee profile")
     if body.to_date < body.from_date:
         raise HTTPException(status_code=400, detail="To date must be after from date")
+    if body.category in ("Half Day", "Permission") and body.from_date != body.to_date:
+        raise HTTPException(status_code=400, detail=f"{body.category} must be for one day only")
     if body.category == "Permission":
         used, perm_limit = await permission_usage(emp["id"], user["org_id"], body.from_date[:7])
         if used >= perm_limit:
@@ -2523,7 +2611,7 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
     doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
            "employee_name": emp["name"], "leave_type": "Permission" if body.category == "Permission" else body.leave_type,
            "from_date": body.from_date, "to_date": body.to_date,
-           "days": days_between(body.from_date, body.to_date),
+           "days": 0.5 if body.category == "Half Day" else days_between(body.from_date, body.to_date),
            "reason": body.reason, "status": "Pending",
            "category": body.category,
            "half_day_type": body.half_day_type,
@@ -2568,7 +2656,7 @@ async def get_permission_usage(month: Optional[str] = None, user: dict = Depends
 async def leaves_log(user: dict = Depends(get_current_user)):
     if user.get("role") not in ("admin", "admin_staff", "super_admin", "team_leader"):
         raise HTTPException(status_code=403, detail="Not allowed")
-    return await db.leaves.find({"org_id": user["org_id"]}, {"_id": 0}).sort([("created_at", -1), ("from_date", -1)]).to_list(2000)
+    return await db.leaves.find({"org_id": user["org_id"]}, {"_id": 0}).sort([("applied_at", -1), ("from_date", -1)]).to_list(2000)
 
 
 MONTHLY_LEAVE_LIMIT = 5
@@ -2580,8 +2668,17 @@ async def monthly_leave_balance(emp_id: str) -> dict:
     used = 0
     async for l in db.leaves.find({"employee_id": emp_id, "status": {"$in": ["Approved", "Pending"]},
                                    "leave_type": {"$in": ["Casual Leave", "Sick Leave"]},
-                                   "from_date": {"$regex": f"^{ym}"}}, {"days": 1}):
-        used += l.get("days") or 0
+                                   "from_date": {"$lte": f"{ym}-31"}, "to_date": {"$gte": f"{ym}-01"}},
+                                  {"category": 1, "from_date": 1, "to_date": 1, "worked_dates": 1}):
+        if l.get("category") == "Half Day":
+            used += 0.5
+            continue
+        worked = l.get("worked_dates") or []  # came to work on these leave days
+        d, end = date.fromisoformat(l["from_date"][:10]), date.fromisoformat(l["to_date"][:10])
+        while d <= end:
+            if d.isoformat()[:7] == ym and d.isoformat() not in worked:
+                used += 1
+            d += timedelta(days=1)
     return {"employee_id": emp_id, "casual": MONTHLY_LEAVE_LIMIT, "sick": 0,
             "used_casual": used, "used_sick": 0}
 
@@ -2740,8 +2837,20 @@ async def postpone_leave(leave_id: str, payload: dict = None, user: dict = Depen
         raise HTTPException(status_code=404, detail="Not found")
     if leave.get("status") not in ("Pending", "Approved", "Rejected"):
         raise HTTPException(status_code=400, detail="This leave cannot be postponed")
-    if leave.get("status") == "Rejected":
-        await db.leaves.update_one({"id": leave_id, "org_id": user["org_id"]}, {"$set": {"status": "Pending"}})
+    try:
+        nf = date.fromisoformat(payload.get("from_date") or "")
+        nt = date.fromisoformat(payload.get("to_date") or "") if leave.get("category") == "Full Day" and payload.get("to_date") else nf
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid new date")
+    if nt < nf:
+        raise HTTPException(status_code=400, detail="To date is before From date")
+    # Only the first click can move this leave to Pending; a second click stops here
+    claimed = await db.leaves.find_one_and_update(
+        {"id": leave_id, "org_id": user["org_id"], "status": leave["status"],
+         "from_date": leave["from_date"], "to_date": leave["to_date"]},
+        {"$set": {"status": "Pending"}})
+    if not claimed:
+        raise HTTPException(status_code=400, detail="Leave already processed")
     if leave.get("status") == "Approved":
         bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(leave.get("leave_type"))
         if bal_field and leave.get("days"):
@@ -2753,14 +2862,6 @@ async def postpone_leave(leave_id: str, payload: dict = None, user: dict = Depen
             if att and not att.get("check_in") and att.get("status") in ("Leave", "Half Day", "Permission", "Work from Home"):
                 await db.attendance.delete_one({"id": att["id"]})
             d += timedelta(days=1)
-        await db.leaves.update_one({"id": leave_id, "org_id": user["org_id"]}, {"$set": {"status": "Pending"}})
-    try:
-        nf = date.fromisoformat(payload.get("from_date") or "")
-        nt = date.fromisoformat(payload.get("to_date") or "") if leave.get("category") == "Full Day" and payload.get("to_date") else nf
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid new date")
-    if nt < nf:
-        raise HTTPException(status_code=400, detail="To date is before From date")
     upd = {"postponed": True, "postponed_from": leave["from_date"], "postponed_from_to": leave.get("to_date"),
            "from_date": nf.isoformat(), "to_date": nt.isoformat()}
     if leave.get("category") == "Full Day":
@@ -3003,17 +3104,45 @@ def month_working_days(month: str) -> int:
     return wd
 
 
+async def permission_paid_days(employee_id: str, month: str, att: list) -> int:
+    """Approved in-limit Permission days not already counted in attendance."""
+    counted = {a["date"][:10] for a in att
+               if a.get("status") in ("Present", "Late", "Work from Home", "Holiday", "Half Day")}
+    rows = await db.leaves.find({"employee_id": employee_id, "status": "Approved",
+                                 "category": "Permission", "over_limit": {"$ne": True},
+                                 "leave_type": {"$nin": ["Unpaid Leave", "Work from Home"]},
+                                 "from_date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(50)
+    days = set()
+    for l in rows:
+        d, end = date.fromisoformat(l["from_date"][:10]), date.fromisoformat(l["to_date"][:10])
+        while d <= end:
+            days.add(d.isoformat())
+            d += timedelta(days=1)
+    return len(days - counted)
+
+
 @api.post("/payroll/generate")
 async def generate_payroll(month: str, user: dict = Depends(require_roles("admin"))):
+    try:
+        if datetime.strptime(month, "%Y-%m").strftime("%Y-%m") != month:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Month must be in YYYY-MM format")
     await refresh_rejoins(user.get("org_id"))
     emps = await db.employees.find({"org_id": user["org_id"], "status": "Active"}, {"_id": 0}).to_list(500)
     wd = month_working_days(month)
     extra_dim = max(0, calendar.monthrange(int(month[:4]), int(month[5:7]))[1] - 30)
     results = []
+    emp_ids = [e["id"] for e in emps]
+    att_by_emp, prev_by_emp = {}, {}
+    for a in await db.attendance.find({"employee_id": {"$in": emp_ids}, "date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(None):
+        att_by_emp.setdefault(a["employee_id"], []).append(a)
+    for x in await db.payroll.find({"employee_id": {"$in": emp_ids}, "month": month}).to_list(None):
+        prev_by_emp.setdefault(x["employee_id"], x)
     for e in emps:
         salary = e.get("monthly_salary", 0)
         per_day = salary / calendar.monthrange(int(month[:4]), int(month[5:7]))[1]  # salary / days in month
-        att = await db.attendance.find({"employee_id": e["id"], "date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(200)
+        att = att_by_emp.get(e["id"], [])
         present_days = 0
         overtime_hours = 0
         DAY_VALUE = {"Present": 1, "Late": 1, "Work from Home": 1, "Holiday": 1, "Half Day": 0.5}
@@ -3033,16 +3162,13 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
         # paid approved leaves
         # Casual / Sick / Other leaves are now treated as LOP (full day = 1, half day = 0.5),
         # so only "Permission" leaves are still counted as paid days here.
-        paid_leaves = await db.leaves.find({"employee_id": e["id"], "status": "Approved",
-                                       "category": "Permission",
-                                       "over_limit": {"$ne": True}, "leave_type": {"$nin": ["Unpaid Leave", "Work from Home"]}, "from_date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(50)
-        paid_leave_days = sum(l["days"] for l in paid_leaves)
+        paid_leave_days = await permission_paid_days(e["id"], month, att)
         
         payable_days = present_days + paid_leave_days
         lop_days = max(0, wd - payable_days)  # 31st counted like any other day
         lop = round(per_day * lop_days, 2)
         overtime = 0  # round((per_day / 8) * overtime_hours, 2)  # overtime disabled
-        prev = await db.payroll.find_one({"employee_id": e["id"], "month": month}) or {}
+        prev = prev_by_emp.get(e["id"]) or {}
         incentive = prev.get("incentive", 0)
         deduction = prev.get("deduction", 0)
         extras = {k: prev.get(k, 0) for k in EXTRA_KEYS}
@@ -3057,7 +3183,7 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
             lop = round(per_day * lop_days, 2)
             extras.update(extra_day=0, extra_day_count=0, att_manual=True, working_days=wd_m, present_days=prev.get("present_days", 0), weekly_off=prev.get("weekly_off", 0))
         net = calc_net(salary, lop, overtime, incentive, deduction, extras)
-        existing = await db.payroll.find_one({"employee_id": e["id"], "month": month})
+        existing = prev_by_emp.get(e["id"])
         doc = {"employee_id": e["id"], "employee_name": e["name"],
                "employee_code": e["employee_code"], "org_id": user["org_id"],
                "month": month, "salary": salary, "lop": lop, "lop_days": lop_days,
@@ -3083,7 +3209,7 @@ async def list_payroll(month: str, user: dict = Depends(require_roles("admin", "
     return rows
 
 
-EXTRA_KEYS = ["extra_duty", "extra_day", "pf", "esi", "mess", "advance"]
+EXTRA_KEYS = ["extra_duty", "extra_day", "pf", "esi", "advance"]
 EMP_KEYS = ["department", "designation", "joining_date", "location", "business_unit",
             "pan_number", "bank_name", "bank_account", "ifsc", "pf_number", "esi_number"]
 
@@ -3101,7 +3227,6 @@ class PayrollAdjustIn(BaseModel):
     extra_duty: Optional[float] = None
     pf: Optional[float] = None
     esi: Optional[float] = None
-    mess: Optional[float] = None
     advance: Optional[float] = None
     leave_balance: Optional[float] = None
     att_manual: Optional[bool] = None
@@ -3167,6 +3292,8 @@ async def get_payslip(pid: str, user: dict = Depends(get_current_user)):
         self_emp = await get_employee_for_user(user)
         if not self_emp or p["employee_id"] != self_emp["id"]:
             raise HTTPException(status_code=403, detail="Not allowed")
+        if p.get("status") not in ("Approved", "Paid"):
+            raise HTTPException(status_code=403, detail="Payslip is not approved yet")
     emp = await db.employees.find_one({"id": p["employee_id"]}, {"_id": 0})
     company = await db.companies.find_one({"id": p["org_id"]}, {"_id": 0})
     att = await db.attendance.find({"employee_id": p["employee_id"], "date": {"$regex": f"^{p['month']}"}}, {"_id": 0}).to_list(62)
@@ -3176,6 +3303,8 @@ async def get_payslip(pid: str, user: dict = Depends(get_current_user)):
     p["auto_present_days"] = sum(DV.get(a.get("status"), 0) for a in att if not _sun(a))
     p["auto_extra_duty_days"] = sum(DV.get(a.get("status"), 0) for a in att if _sun(a) and a.get("check_in"))
     p["auto_working_days"] = month_working_days(p["month"])
+    if p.get("status") == "Draft":
+        p["paid_leave_days"] = await permission_paid_days(p["employee_id"], p["month"], att)
     p["days_in_month"] = _cal.monthrange(int(p["month"][:4]), int(p["month"][5:7]))[1]
     return {"payroll": p, "employee": emp, "company": company}
 
@@ -3551,9 +3680,11 @@ async def create_announcement(body: AnnouncementIn, user: dict = Depends(require
     
     # Notify all staff
     users = await db.users.find({"org_id": user["org_id"]}).to_list(None)
-    for u in users:
-        if u["id"] != user["id"]:
-            await create_notification(u["id"], "announcement", f"New Announcement: {body.title}")
+    notes = [{"id": uid(), "user_id": u["id"], "type": "announcement",
+              "message": f"New Announcement: {body.title}", "read": False,
+              "created_at": now_utc().isoformat()} for u in users if u["id"] != user["id"]]
+    if notes:
+        await db.notifications.insert_many(notes)
             
     return doc
 
@@ -3964,15 +4095,20 @@ from contextlib import asynccontextmanager
 INDEXES = {
     "users": [["org_id"], ["email"], ["phone"], ["employee_id_ref"]],
     "employees": [["org_id"], ["user_id"]],
-    "attendance": [["employee_id", "date"], ["org_id", "date"], ["check_out"]],
-    "leaves": [["org_id", "status"], ["employee_id"]],
+    "attendance": [["employee_id", "date"], ["org_id", "date"], ["check_out"], ["org_id", "auto_checkout", "date"],
+                   ["date", "check_out"], ["check_in_selfie_id"], ["check_out_selfie_id"]],
+    "leaves": [["org_id", "status"], ["employee_id"], ["org_id", "status", "from_date", "to_date"]],
     "leave_balances": [["employee_id"]],
     "payroll": [["org_id", "month"], ["employee_id", "month"]],
-    "tasks": [["org_id"]],
+    "tasks": [["org_id"], ["org_id", "assignee_id", "created_at"]],
     "myspace_items": [["org_id"], ["owner_id"]],
     "chats": [["org_id", "recipient_id", "created_at"], ["org_id", "sender_id"]],
     "chat_groups": [["members"]],
-    "notifications": [["user_id"]],
+    "notifications": [["user_id"], ["user_id", "created_at"]],
+    "selfies": [["id"]],
+    "chat_files": [["name"]],
+    "push_subscriptions": [["user_id"], ["endpoint"]],
+    "reminder_devices": [["user_id"], ["token_hash"], ["fcm_token"]],
     "announcements": [["org_id"]],
     "notices": [["org_id"]],
     "activities": [["org_id"]],
@@ -3997,6 +4133,13 @@ async def ensure_indexes():
             except Exception as e:
                 failed += 1
                 log.warning(f"index {c}{k} skipped: {e}")
+    try:
+        await db.employees.create_index([("org_id", 1), ("employee_code", 1)], unique=True, name="unique_employee_code",
+                                        partialFilterExpression={"employee_code": {"$gt": ""}})
+        ok += 1
+    except Exception as e:
+        failed += 1
+        log.warning(f"unique employee code index skipped, check for duplicate codes: {e}")
     log.info(f"indexes ensured: {ok} ok, {failed} skipped")
 
 

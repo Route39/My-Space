@@ -4,6 +4,8 @@ import PayslipEdit from "@/pages/PayslipEdit";
 import { Toaster } from "@/components/ui/sonner";
 import { AuthProvider, useAuth } from "@/context/AuthContext";
 import Layout from "@/components/Layout";
+import { ConfirmHost } from "@/components/confirm";
+import LoadError from "@/components/LoadError";
 import Login from "@/pages/Login";
 import Signup from "@/pages/Signup";
 import Dashboard from "@/pages/Dashboard";
@@ -35,13 +37,14 @@ function InactiveBanner() {
 }
 
 function Protected({ children, roles }) {
-  const { user, employee, loading } = useAuth();
+  const { user, employee, loading, offline, refresh } = useAuth();
   if (loading)
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F8F9FA]">
         <div className="w-8 h-8 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
       </div>
     );
+  if (!user && offline) return <div className="p-6"><LoadError onRetry={refresh} /></div>;
   if (!user) return <Navigate to="/login" replace />;
   if (roles && !roles.includes(user.role)) return <Navigate to="/" replace />;
   return <Layout>{isInactiveStaff(user, employee) && <InactiveBanner />}{children}</Layout>;
@@ -93,6 +96,7 @@ export default function App() {
           <AppRoutes />
         </BrowserRouter>
         <Toaster position="top-right" richColors />
+        <ConfirmHost />
       </AuthProvider>
     </div>
   );

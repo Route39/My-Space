@@ -10,6 +10,8 @@ export function AuthProvider({ children }) {
   const [tenant, setTenant] = useState(null);
   const [loading, setLoading] = useState(true);
 
+  const [offline, setOffline] = useState(false); // could not reach the server on open
+
   const loadMe = useCallback(async () => {
     const token = localStorage.getItem("attendy_token");
     if (!token) {
@@ -20,8 +22,11 @@ export function AuthProvider({ children }) {
       const { data } = await api.get("/auth/me");
       setUser(data.user);
       setEmployee(data.employee);
+      setOffline(false);
     } catch (e) {
-      localStorage.removeItem("attendy_token");
+      // no reply or a server error: keep the login and show Retry
+      if (!e.response || e.response.status >= 500) setOffline(true);
+      else { localStorage.removeItem("attendy_token"); setOffline(false); }
     }
     setLoading(false);
   }, []);
@@ -82,7 +87,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, employee, tenant, loading, login, setSession, logout, refresh: loadMe }}>
+    <AuthContext.Provider value={{ user, employee, tenant, loading, offline, login, setSession, logout, refresh: loadMe }}>
       {children}
     </AuthContext.Provider>
   );

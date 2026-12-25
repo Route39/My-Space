@@ -20,6 +20,15 @@ class TrimMiddleware:
             scope = dict(scope, query_string=urlencode([(k, _clean(v, k)) for k, v in pairs]).encode())
         if b"application/json" not in dict(scope.get("headers") or []).get(b"content-type", b""):
             return await self.app(scope, receive, send)
+        try:
+            size = int(dict(scope.get("headers") or []).get(b"content-length", b"0"))
+        except ValueError:
+            size = 0
+        if size > 25_000_000:
+            await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+            return await send({"type": "http.response.body", "body": b'{"detail":"Upload is too large."}'})
+        if size > 200_000:  # selfies and files: nothing to trim
+            return await self.app(scope, receive, send)
         body, more = b"", True
         while more:
             m = await receive(); body += m.get("body", b""); more = m.get("more_body", False)
