@@ -545,8 +545,6 @@ async def create_organization(name, slug, admin_name, admin_email, password,
         "id": user_id, "org_id": org_id, "email": admin_email, "password_hash": await asyncio.to_thread(hash_password, password),
         "name": admin_name, "role": "admin", "employee_id_ref": emp_id, "created_at": now_utc().isoformat(),
     })
-    await db.leave_balances.insert_one({"id": uid(), "org_id": org_id, "employee_id": emp_id,
-                                        "casual": 12, "sick": 8, "used_casual": 0, "used_sick": 0})
     return org_id, user_id
 
 
@@ -683,6 +681,9 @@ async def login(body: LoginIn):
 @api.get("/auth/me")
 async def me(user: dict = Depends(get_current_user)):
     emp = await get_employee_for_user(user)
+    if emp and emp.get("status") == "Inactive" and emp.get("rejoin_date") and emp["rejoin_date"] <= today_str():
+        await refresh_rejoins(emp.get("org_id"))
+        emp = await get_employee_for_user(user)
     return {"user": user, "employee": emp}
 
 
@@ -1191,10 +1192,6 @@ async def create_employee(body: EmployeeIn, user: dict = Depends(require_roles("
         "name": body.name, "role": body.role, "employee_id_ref": emp_id,
         "created_at": now_utc().isoformat(),
     })
-    await db.leave_balances.insert_one({
-        "id": uid(), "org_id": user["org_id"], "employee_id": emp_id,
-        "casual": 12, "sick": 8, "used_casual": 0, "used_sick": 0,
-    })
     await log_activity(user["org_id"], f"New staff added: {body.name}")
     emp.pop("_id", None)
     return emp
@@ -1353,6 +1350,8 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
         if body.phone != (emp or {}).get("phone"):
             await ensure_unique_contact("", body.phone, {"id": {"$ne": user["id"]}})
 
+    if body.phone:
+        updates["phone"] = body.phone
     if updates:
         change = {"$set": updates}
         if body.password:
@@ -1450,6 +1449,13 @@ async def delete_my_account(body: DeleteAccountIn, user: dict = Depends(get_curr
     for c in ("push_subscriptions", "reminder_devices"):
         await db[c].delete_many({"user_id": user["id"]})
     await db.chat_groups.update_many({"members": user["id"]}, {"$pull": {"members": user["id"]}})
+    me = user["id"]
+    for c in ("myspace_items", "myspace_files"):
+        await db[c].delete_many({"owner_id": me})
+    if emp:
+        await db.attendance_audit_log.delete_many({"employee_id": emp["id"]})
+    direct = {"$or": [{"recipient_id": me}, {"sender_id": me, "recipient_id": {"$nin": [None, "", "group"], "$not": {"$regex": "^grp_"}}}]}
+    await db.chats.delete_many(direct)
     await db.users.delete_one({"id": user["id"]})
     return {"message": "Account deleted", "id": user["id"]}
 
@@ -1502,9 +1508,6 @@ async def release_leave_day(emp: dict, day: str, org_id: str):
         upd.update(status="Cancelled", cancel_reason="Came to work",
                    decided_by=f"{emp['name']} (came to work)", decided_at=datetime.now(timezone.utc).isoformat())
     await db.leaves.update_one({"id": lv["id"]}, {"$set": upd})
-    bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(lv.get("leave_type"))
-    if bal_field:
-        await db.leave_balances.update_one({"employee_id": emp["id"]}, {"$inc": {bal_field: -1}})
     msg = f"{emp['name']} came to work on leave day ({day}), leave adjusted"
     if emp.get("team_leader_id"):
         tl_user = await db.users.find_one({"employee_id_ref": emp["team_leader_id"]})
@@ -1912,7 +1915,7 @@ async def checkout_open_record(user: dict) -> Optional[dict]:
 
 @api.get("/reminder/checkout")
 async def reminder_checkout_status(user: dict = Depends(reminder_user)):
-    return {"show": bool(await checkout_open_record(user))}
+    return {"show": bool(await checkout_reminder_due(user))}
 
 
 @api.post("/reminder/checkout/snooze")
@@ -2343,10 +2346,10 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
     if location and location != "all":
         emps = [e for e in emps if (e.get("location") or "").strip().lower() == location.strip().lower()]
     emp_ids = [e["id"] for e in emps]
-    att = await db.attendance.find({"date": d, "employee_id": {"$in": emp_ids}}, {"_id": 0}).to_list(500)
+    att = await db.attendance.find({"date": d, "employee_id": {"$in": emp_ids}}, {"_id": 0}).to_list(None)
     att_map = {a["employee_id"]: a for a in att}
     # who is on leave today
-    on_leave = await db.leaves.find({"org_id": user["org_id"], "status": "Approved", "from_date": {"$lte": d}, "to_date": {"$gte": d}}, {"_id": 0}).to_list(500)
+    on_leave = await db.leaves.find({"org_id": user["org_id"], "status": "Approved", "from_date": {"$lte": d}, "to_date": {"$gte": d}}, {"_id": 0}).to_list(None)
     leave_ids = {l["employee_id"] for l in on_leave}
     rows = []
     for e in emps:
@@ -2545,6 +2548,7 @@ async def apply_attendance_mark(employee_id: str, date_str: str, status: str, us
            "date": date_str, "check_in": None, "check_out": None, "hours": 0, "status": status, **extra}
     if manual and changed:
         doc.update(await record_manual_change(user, doc["id"], employee_id, date_str, prev, status, reason_txt))
+    doc["day_key"] = f"{employee_id}:{date_str}"
     await db.attendance.insert_one(doc)
     doc.pop("_id", None)
     await attach_manual_history([doc])
@@ -2722,10 +2726,25 @@ async def my_leaves(user: dict = Depends(get_current_user)):
 def is_leave_admin(user: dict) -> bool:
     return user["role"] in ("admin", "admin_staff")
 
+from starlette.requests import Request as _Req
+
+
+async def tl_filter(user):
+    """Team leaders: only leaves of their own team. Others: no filter."""
+    if user["role"] != "team_leader":
+        return {}
+    me = await get_employee_for_user(user)
+    team = await db.employees.find({"org_id": user["org_id"], "team_leader_id": me["id"]}, {"_id": 0, "id": 1}).to_list(None) if me else []
+    return {"employee_id": {"$in": [e["id"] for e in team]}}
+
+
 def require_leave_admin():
-    async def dep(user: dict = Depends(get_current_user)):
+    async def dep(request: _Req, user: dict = Depends(get_current_user)):
         if not is_leave_admin(user) and user["role"] != "team_leader":
             raise HTTPException(status_code=403, detail="Not allowed")
+        lid = request.path_params.get("leave_id")
+        if lid and user["role"] == "team_leader" and not await db.leaves.find_one({"id": lid, "org_id": user["org_id"], **await tl_filter(user)}):
+            raise HTTPException(status_code=403, detail="Not your team")
         return user
     return dep
 
@@ -2747,7 +2766,7 @@ async def mark_leave_decision_seen(leave_id: str, user: dict = Depends(get_curre
 
 @api.get("/leaves/pending")
 async def pending_leaves(user: dict = Depends(require_leave_admin())):
-    leaves = await db.leaves.find({"org_id": user["org_id"], "status": "Pending"}, {"_id": 0}).sort("applied_at", -1).to_list(100)
+    leaves = await db.leaves.find({"org_id": user["org_id"], "status": "Pending", **await tl_filter(user)}, {"_id": 0}).sort("applied_at", -1).to_list(100)
     if is_leave_admin(user):
         for l in leaves:
             emp = await db.employees.find_one({"id": l["employee_id"], "org_id": user["org_id"]}, {"_id": 0, "phone": 1})
@@ -2756,7 +2775,7 @@ async def pending_leaves(user: dict = Depends(require_leave_admin())):
 
 @api.get("/leaves/came-to-work")
 async def came_to_work_leaves(user: dict = Depends(require_leave_admin())):
-    return await db.leaves.find({"org_id": user["org_id"], "worked_dates.0": {"$exists": True},
+    return await db.leaves.find({**await tl_filter(user), "org_id": user["org_id"], "worked_dates.0": {"$exists": True},
                                  "worked_ack": {"$ne": True}}, {"_id": 0}).to_list(100)
 
 @api.put("/leaves/{leave_id}/ack-worked")
@@ -2794,10 +2813,6 @@ async def approve_leave(leave_id: str, payload: dict = None, user: dict = Depend
     if res.modified_count == 0:
         raise HTTPException(status_code=400, detail="Leave already processed")
     # deduct balance & mark attendance leave
-    if leave["leave_type"] == "Casual Leave":
-        await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {"used_casual": leave["days"]}})
-    elif leave["leave_type"] == "Sick Leave":
-        await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {"used_sick": leave["days"]}})
     # Permissions: first PERMISSIONS_PER_MONTH per month stay "Permission";
     # from the next one onwards the day is treated as a Half Day (0.5 LOP day)
     perm_status = "Permission"
@@ -2852,9 +2867,6 @@ async def postpone_leave(leave_id: str, payload: dict = None, user: dict = Depen
     if not claimed:
         raise HTTPException(status_code=400, detail="Leave already processed")
     if leave.get("status") == "Approved":
-        bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(leave.get("leave_type"))
-        if bal_field and leave.get("days"):
-            await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {bal_field: -leave["days"]}})
         d = date.fromisoformat(leave["from_date"])
         end = date.fromisoformat(leave["to_date"])
         while d <= end:
@@ -2881,9 +2893,6 @@ async def reject_leave(leave_id: str, payload: dict = None, user: dict = Depends
     if res.modified_count == 0:
         raise HTTPException(status_code=400, detail="Leave already processed")
     if was_approved:
-        bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(leave.get("leave_type"))
-        if bal_field and leave.get("days"):
-            await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {bal_field: -leave["days"]}})
         d = date.fromisoformat(leave["from_date"])
         end = date.fromisoformat(leave["to_date"])
         while d <= end:
@@ -2939,9 +2948,6 @@ async def reject_leave_date(leave_id: str, body: RejectDateIn, user: dict = Depe
     if len(parts) == 2:  # middle date: the later dates become their own approved leave
         await db.leaves.insert_one({**leave, **part_fields(parts[1]), "id": uid(), "decision_seen": True})
 
-    bal_field = {"Casual Leave": "used_casual", "Sick Leave": "used_sick"}.get(leave.get("leave_type"))
-    if bal_field:
-        await db.leave_balances.update_one({"employee_id": leave["employee_id"]}, {"$inc": {bal_field: -1}})
     att = await db.attendance.find_one({"employee_id": leave["employee_id"], "date": day, "org_id": user["org_id"]})
     if att and not att.get("check_in") and att.get("status") in ("Leave", "Half Day", "Permission", "Work from Home"):
         await db.attendance.delete_one({"id": att["id"]})
@@ -2968,6 +2974,9 @@ async def ensure_task(task_id: str, user: dict) -> dict:
         emp = await get_employee_for_user(user)
         if not emp or t.get("assignee_id") != emp["id"]:
             raise HTTPException(status_code=403, detail="Not allowed")
+    if user["role"] == "team_leader" and t.get("assignee_id"):
+        if t["assignee_id"] not in [e["id"] for e in await list_employees(user)]:
+            raise HTTPException(status_code=403, detail="Not your team")
     return t
 
 
@@ -3082,6 +3091,7 @@ async def add_comment(task_id: str, body: CommentIn, user: dict = Depends(get_cu
 
 @api.delete("/tasks/{task_id}")
 async def delete_task(task_id: str, user: dict = Depends(require_roles("admin", "team_leader"))):
+    await ensure_task(task_id, user)
     await db.tasks.delete_one({"id": task_id, "org_id": user["org_id"]})
     return {"ok": True}
 
@@ -3104,11 +3114,12 @@ def month_working_days(month: str) -> int:
     return wd
 
 
-async def permission_paid_days(employee_id: str, month: str, att: list) -> int:
+async def permission_paid_days(employee_id: str, month: str, att: list, rows: Optional[list] = None) -> int:
     """Approved in-limit Permission days not already counted in attendance."""
     counted = {a["date"][:10] for a in att
                if a.get("status") in ("Present", "Late", "Work from Home", "Holiday", "Half Day")}
-    rows = await db.leaves.find({"employee_id": employee_id, "status": "Approved",
+    if rows is None:
+        rows = await db.leaves.find({"employee_id": employee_id, "status": "Approved",
                                  "category": "Permission", "over_limit": {"$ne": True},
                                  "leave_type": {"$nin": ["Unpaid Leave", "Work from Home"]},
                                  "from_date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(50)
@@ -3139,6 +3150,11 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
         att_by_emp.setdefault(a["employee_id"], []).append(a)
     for x in await db.payroll.find({"employee_id": {"$in": emp_ids}, "month": month}).to_list(None):
         prev_by_emp.setdefault(x["employee_id"], x)
+    perms = {}
+    for l in await db.leaves.find({"employee_id": {"$in": emp_ids}, "status": "Approved", "category": "Permission",
+                                   "over_limit": {"$ne": True}, "leave_type": {"$nin": ["Unpaid Leave", "Work from Home"]},
+                                   "from_date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(None):
+        perms.setdefault(l["employee_id"], []).append(l)
     for e in emps:
         salary = e.get("monthly_salary", 0)
         per_day = salary / calendar.monthrange(int(month[:4]), int(month[5:7]))[1]  # salary / days in month
@@ -3162,7 +3178,7 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
         # paid approved leaves
         # Casual / Sick / Other leaves are now treated as LOP (full day = 1, half day = 0.5),
         # so only "Permission" leaves are still counted as paid days here.
-        paid_leave_days = await permission_paid_days(e["id"], month, att)
+        paid_leave_days = await permission_paid_days(e["id"], month, att, perms.get(e["id"], []))
         
         payable_days = present_days + paid_leave_days
         lop_days = max(0, wd - payable_days)  # 31st counted like any other day
@@ -3205,8 +3221,10 @@ async def generate_payroll(month: str, user: dict = Depends(require_roles("admin
 
 @api.get("/payroll")
 async def list_payroll(month: str, user: dict = Depends(require_roles("admin", "team_leader"))):
-    rows = await db.payroll.find({"org_id": user["org_id"], "month": month}, {"_id": 0}).to_list(500)
-    return rows
+    q = {"org_id": user["org_id"], "month": month}
+    if user["role"] == "team_leader":  # own approved payslip only
+        q.update({"employee_id": user.get("employee_id_ref") or "none", "status": {"$in": ["Approved", "Paid"]}})
+    return await db.payroll.find(q, {"_id": 0}).to_list(500)
 
 
 EXTRA_KEYS = ["extra_duty", "extra_day", "pf", "esi", "advance"]
@@ -3288,7 +3306,7 @@ async def get_payslip(pid: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Not found")
     if p.get("org_id") != user["org_id"]:
         raise HTTPException(status_code=403, detail="Not allowed")
-    if user["role"] == "staff":
+    if user["role"] in ("staff", "team_leader"):
         self_emp = await get_employee_for_user(user)
         if not self_emp or p["employee_id"] != self_emp["id"]:
             raise HTTPException(status_code=403, detail="Not allowed")
@@ -3679,7 +3697,7 @@ async def create_announcement(body: AnnouncementIn, user: dict = Depends(require
     doc.pop("_id", None)
     
     # Notify all staff
-    users = await db.users.find({"org_id": user["org_id"]}).to_list(None)
+    users = await db.users.find({"org_id": user["org_id"]}, {"_id": 0, "id": 1}).to_list(None)
     notes = [{"id": uid(), "user_id": u["id"], "type": "announcement",
               "message": f"New Announcement: {body.title}", "read": False,
               "created_at": now_utc().isoformat()} for u in users if u["id"] != user["id"]]
@@ -3702,6 +3720,12 @@ async def delete_announcement(ann_id: str, user: dict = Depends(require_roles("a
 async def create_notice(body: NoticeIn, user: dict = Depends(require_roles("admin"))):
     now = now_ist()
     expires_at = now + timedelta(hours=body.duration_hours)
+    last_day = body.to_date or body.from_date
+    if last_day:  # keep the notice at least until its own dates are over
+        try:
+            expires_at = max(expires_at, datetime.fromisoformat(f"{last_day}T23:59:59").replace(tzinfo=IST))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid notice date")
     doc = {
         "id": uid(),
         "org_id": user["org_id"],
@@ -3734,10 +3758,19 @@ async def get_active_notices(user: dict = Depends(get_current_user)):
     for n in notices:
         if n.get("expires_at") and datetime.fromisoformat(n["expires_at"]).replace(tzinfo=IST) <= now:
             await db.notices.delete_one({"id": n["id"]})
-        else:
+        elif notice_on_now(n, now):
             active.append(n)
             
     return active
+
+def notice_on_now(n: dict, now: datetime) -> bool:
+    """Show only within the notice's dates and daily hours (empty = no limit)."""
+    d, t = now.strftime("%Y-%m-%d"), now.strftime("%H:%M")
+    if (n.get("from_date") and d < n["from_date"]) or (n.get("to_date") and d > n["to_date"]):
+        return False
+    a, b = n.get("from_time") or "00:00", n.get("to_time") or "23:59"
+    return a <= t <= b if a <= b else (t >= a or t <= b)
+
 
 @api.get("/notices")
 async def list_all_notices(user: dict = Depends(require_roles("admin"))):
@@ -3773,6 +3806,31 @@ class ChatGroupIn(BaseModel):
 import os as _os
 from fastapi.responses import FileResponse as _FR
 CHAT_DIR=_os.path.join(_os.path.dirname(__file__),"uploads","chat"); _os.makedirs(CHAT_DIR,exist_ok=True)
+@api.get("/map-tile/{z}/{x}/{y}.png")
+async def map_tile(z: int, x: int, y: int):
+    """Map picture for the selfie stamp, cached in MongoDB."""
+    from fastapi.responses import Response as TileResponse
+    if not (14 <= z <= 19 and 0 <= x < 2 ** z and 0 <= y < 2 ** z):
+        raise HTTPException(404, "Not found")
+    key = f"{z}/{x}/{y}"
+    doc = await db.map_tiles.find_one({"id": key})
+    if not doc:
+        def fetch():
+            import urllib.request
+            q = urllib.request.Request(f"https://tile.openstreetmap.org/{key}.png", headers={"User-Agent": "MySpace/1.0 (+https://myspace.attendy.in)"})
+            with urllib.request.urlopen(q, timeout=8) as f:
+                return f.read()
+        try:
+            doc = {"data": await asyncio.to_thread(fetch)}
+        except Exception:
+            raise HTTPException(404, "Map not available")
+        try:
+            await db.map_tiles.update_one({"id": key}, {"$set": doc}, upsert=True)
+        except Exception as e:  # map still shows, just not cached
+            logging.warning(f"map tile not cached: {e}")
+    return TileResponse(content=bytes(doc["data"]), media_type="image/png", headers={"Cache-Control": "public, max-age=604800"})
+
+
 @api.post("/chat/upload")
 async def chat_upload(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     ext=_os.path.splitext(file.filename or "")[1].lower()
@@ -3784,7 +3842,11 @@ async def chat_upload(file: UploadFile = File(...), user: dict = Depends(get_cur
     kind="image" if ext in {".jpg",".jpeg",".png",".webp",".gif"} else "file"
     return {"url":f"/api/chat/file/{name}","name":file.filename,"type":kind}
 @api.get("/chat/file/{name}")
-async def chat_file(name: str):
+async def chat_file(name: str, user: dict = Depends(get_current_user)):
+    me,org=user["id"],user["org_id"]
+    gids=[g["id"] async for g in db.chat_groups.find({"org_id":org,"members":me})]
+    if not await db.chats.find_one({"org_id":org,"attachment_url":"/api/chat/file/"+name,"$or":[{"sender_id":me},{"recipient_id":{"$in":[None,"","group",me,*gids]}}]}):
+        raise HTTPException(404,"Not found")
     doc=await db.chat_files.find_one({"name": _os.path.basename(name)}, {"_id":0,"data":1})
     if doc:
         import mimetypes as _mt
@@ -3794,10 +3856,17 @@ async def chat_file(name: str):
     if not _os.path.exists(f): raise HTTPException(404,"Not found")
     return _FR(f)
 
+async def ensure_same_org(user, ids):
+    ids = [i for i in ids if i]
+    if ids and await db.users.find_one({"id": {"$in": ids}, "org_id": {"$ne": user["org_id"]}}):
+        raise HTTPException(400, "User is not in your workspace")
+
+
 @api.post("/chat/groups")
 async def create_chat_group(body: ChatGroupIn, user: dict = Depends(require_roles("admin", "admin_staff"))):
     group_id = "grp_" + uid()
     members = body.members
+    await ensure_same_org(user, members)
     if user["id"] not in members:
         members.append(user["id"])
         
@@ -3820,6 +3889,7 @@ async def update_chat_group(group_id: str, body: ChatGroupIn, user: dict = Depen
         raise HTTPException(status_code=404, detail="Group not found")
         
     members = body.members
+    await ensure_same_org(user, members)
     if user["id"] not in members:
         members.append(user["id"])
         
@@ -3916,6 +3986,7 @@ async def get_chat_messages(recipient_id: str, user: dict = Depends(get_current_
 
 @api.post("/chat/messages")
 async def send_chat_message(body: ChatMsgIn, user: dict = Depends(get_current_user)):
+    await ensure_same_org(user, [body.recipient_id, *body.mentions])
     if body.recipient_id and body.recipient_id.startswith("grp_"):
         group = await db.chat_groups.find_one({"id": body.recipient_id, "members": user["id"]})
         if not group:
@@ -4078,6 +4149,8 @@ async def delete_shift(shift_id: str, user: dict = Depends(require_roles("admin"
 # include router
 app.include_router(api)
 
+from rate_limit import RateLimit
+app.add_middleware(RateLimit)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -4160,6 +4233,8 @@ async def lifespan(app):
     app.state.auto_checkout_task.cancel()
     app.state.still_working_push_task.cancel()
     app.state.still_working_fcm_task.cancel()
+    app.state.checkout_reminder_task.cancel()
+    app.state.permission_reminder_task.cancel()
     client.close()
 
 app.router.lifespan_context = lifespan

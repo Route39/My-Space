@@ -8,6 +8,7 @@ import { confirmBox } from "@/components/confirm";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar } from "@/components/common";
 import { format } from "date-fns";
+import ChatAttachment from "@/components/ChatAttachment";
 
 export default function ChatPage() {
   const { user } = useAuth();
@@ -90,9 +91,6 @@ export default function ChatPage() {
     try {
       const { data } = await api.get("/chat/groups");
       setGroups(data);
-      if (activeChat === "group") {
-        if (data.length > 0) setActiveChat(prev => prev === "group" ? data[0].id : prev);
-      }
     } catch (err) { }
   };
 
@@ -220,7 +218,7 @@ export default function ChatPage() {
       fetchMessages();
       refreshLists();
     } catch (err) {
-      console.error(err);
+      toast.error("Message not sent"); setText((t) => t || msg);
     }
   };
 
@@ -230,7 +228,7 @@ export default function ChatPage() {
       setActiveMenu(null);
       fetchMessages();
     } catch (err) {
-      console.error(err);
+      toast.error("Could not delete message");
     }
   };
 
@@ -240,7 +238,7 @@ export default function ChatPage() {
       await api.delete(`/chat/clear?recipient_id=${activeChat}`);
       fetchMessages();
     } catch (err) {
-      console.error(err);
+      toast.error("Could not clear chat");
     }
   };
 
@@ -264,7 +262,7 @@ export default function ChatPage() {
       setEditGroupId(null);
       fetchGroups();
     } catch (err) {
-      console.error(err);
+      toast.error("Could not save group");
     }
   };
 
@@ -277,7 +275,7 @@ export default function ChatPage() {
       setActiveChat("group"); 
       fetchGroups();
     } catch (err) {
-      console.error(err);
+      toast.error("Could not delete group");
     }
   };
 
@@ -319,6 +317,16 @@ export default function ChatPage() {
               </button>
             )}
           </div>
+          <div
+            onClick={() => openChat("group")}
+            className={`p-3 mx-2 rounded-xl flex items-center gap-3 cursor-pointer transition-colors ${activeChat === "group" ? "bg-emerald-50" : "hover:bg-slate-100"}`}
+          >
+            <Avatar name="Team Chat" size={40} />
+            <div>
+              <h3 className="font-semibold text-slate-800">Team Chat</h3>
+              <p className="text-xs text-slate-500">Everyone</p>
+            </div>
+          </div>
           {groups.map(g => (
             <div
               key={g.id}
@@ -352,8 +360,6 @@ export default function ChatPage() {
               >
                 <div className="relative shrink-0">
                   <Avatar name={staff.name} size={42} />
-                  {/* Online/Offline indicator */}
-                  <span className={`absolute bottom-0 right-0 w-3 h-3 border-2 border-white rounded-full ${uid.charCodeAt(uid.length - 1) % 2 === 0 ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2"><h3 className={`truncate text-slate-800 ${staff.unread_count > 0 && activeChat !== uid ? "font-bold" : "font-medium"}`}>{staff.name}</h3>{(staff.unread_count > 0 && activeChat !== uid) && (<span className="min-w-[20px] h-5 px-1.5 rounded-full bg-emerald-500 text-white text-[11px] font-bold flex items-center justify-center shrink-0">{staff.unread_count > 99 ? "99+" : staff.unread_count}</span>)}</div>
@@ -420,9 +426,7 @@ export default function ChatPage() {
                   {showName && (
                     <p className="text-[11px] font-semibold text-emerald-600 mb-1">{msg.sender_name}</p>
                   )}
-                  <>{msg.attachment_url && (msg.attachment_type === "image"
-  ? <a href={fileBase + msg.attachment_url} target="_blank" rel="noreferrer"><img src={fileBase + msg.attachment_url} alt={msg.attachment_name} className="max-w-[240px] max-h-[240px] rounded-lg mb-1 object-cover" /></a>
-  : <a href={fileBase + msg.attachment_url} target="_blank" rel="noreferrer" className="flex items-center gap-2 bg-white/60 rounded-lg px-3 py-2 mb-1 text-sm underline"><FileText size={18} />{msg.attachment_name}</a>)}
+                  <>{msg.attachment_url && <ChatAttachment msg={msg} />}
 {msg.message && <p className="text-sm whitespace-pre-wrap leading-relaxed"><LeaveMsgText text={msg.message} /></p>}</>
                   <p className="text-[10px] text-slate-400 text-right mt-1.5">{format(time, "HH:mm")}</p>
 

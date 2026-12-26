@@ -107,3 +107,8 @@ backend/uploads/
 
 # runtime uploads
 backend/uploads/
+
+# Android signing
+keystore.properties
+*.jks
+*.keystore

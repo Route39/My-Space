@@ -75,7 +75,8 @@
   "scripts": {
     "start": "craco start",
     "build": "craco build",
-    "test": "craco test"
+    "test": "craco test",
+    "build:android": "REACT_APP_BACKEND_URL=https://myspace.attendy.in yarn build && npx cap sync android"
   },
   "browserslist": {
     "production": [

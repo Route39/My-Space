@@ -61,8 +61,10 @@ export default function MySpace() {
   const setViewPref = (v) => { setView(v); localStorage.setItem("myspace_view", v); };
 
   const load = useCallback(async () => {
-    const { data } = await api.get("/myspace", { params: { filter, q: q || undefined } });
-    setItems(data);
+    try {
+      const { data } = await api.get("/myspace", { params: { filter, q: q || undefined } });
+      setItems(data);
+    } catch { toast.error("Could not load items", { id: "ms" }); }
     setLoading(false);
   }, [filter, q]);
   useEffect(() => { const t = setTimeout(load, 200); return () => clearTimeout(t); }, [load]);
@@ -71,8 +73,8 @@ export default function MySpace() {
   const pinned = items.filter((i) => i.pinned);
   const recent = items.filter((i) => !i.pinned);
 
-  const togglePin = async (e, item) => { e.stopPropagation(); await api.put(`/myspace/${item.id}/pin`); load(); };
-  const remove = async (e, item) => { e.stopPropagation(); if (!(await confirmBox("Delete this item?"))) return; await api.delete(`/myspace/${item.id}`); toast.success("Deleted"); load(); };
+  const togglePin = async (e, item) => { e.stopPropagation(); try { await api.put(`/myspace/${item.id}/pin`); load(); } catch { toast.error("Could not pin item"); } };
+  const remove = async (e, item) => { e.stopPropagation(); if (!(await confirmBox("Delete this item?"))) return; try { await api.delete(`/myspace/${item.id}`); toast.success("Deleted"); load(); } catch { toast.error("Could not delete item"); } };
 
   const onDragEnd = async (result) => {
     const { destination, draggableId, source } = result;
@@ -268,7 +270,7 @@ function Editor({ item, me, onClose, onSaved }) {
 
         <div className="flex items-center gap-2">
           <Label className="text-xs text-slate-500">Status</Label>
-          <Select value={f.status || "new"} onValueChange={(v) => { set("status", v); if (!isNew && owned) api.put(`/myspace/${item.id}`, { status: v }).then(() => toast.success("Status updated")); }} disabled={!owned}>
+          <Select value={f.status || "new"} onValueChange={(v) => { set("status", v); if (!isNew && owned) api.put(`/myspace/${item.id}`, { status: v }).then(() => toast.success("Status updated")).catch(() => toast.error("Could not update status")); }} disabled={!owned}>
             <SelectTrigger className="rounded-xl h-9 w-40" data-testid="editor-status">
               <span className={`w-2 h-2 rounded-full mr-1.5 ${STATUSES[f.status || "new"].dot}`} /><SelectValue />
             </SelectTrigger>

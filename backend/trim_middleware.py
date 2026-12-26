@@ -32,6 +32,9 @@ class TrimMiddleware:
         body, more = b"", True
         while more:
             m = await receive(); body += m.get("body", b""); more = m.get("more_body", False)
+            if len(body) > 25_000_000:
+                await send({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+                return await send({"type": "http.response.body", "body": b'{"detail":"Upload is too large."}'})
         try: body = json.dumps(_clean(json.loads(body))).encode()
         except Exception: pass
         scope = dict(scope, headers=[(k, v) for k, v in scope["headers"] if k != b"content-length"] + [(b"content-length", str(len(body)).encode())])

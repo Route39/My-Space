@@ -14,8 +14,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Button } from "@/components/ui/button";
 
+const NoticeBrand = () => { const { tenant } = useAuth(); return <>{tenant?.name || "Route 39"}</>; };
+
 const ALL_NAV = [
-  { to: "/", label: "Dashboard", icon: Home, roles: ["admin", "team_leader", "staff"] },
+  { to: "/", label: "Dashboard", icon: Home, roles: ["super_admin", "admin", "team_leader", "staff"] },
   { to: "/staff", label: "Staff", icon: Users, roles: ["admin", "team_leader"] },
   { to: "/attendance", label: "Attendance", icon: Clock, roles: ["admin", "team_leader", "staff"] },
   { to: "/tasks", label: "Tasks", icon: KanbanSquare, roles: ["admin", "team_leader", "staff"] },
@@ -349,7 +351,7 @@ function NoticeDaemon() {
             <div className="w-20 h-20 rounded-2xl bg-white/20 backdrop-blur-xl flex items-center justify-center shadow-lg mb-4 ring-4 ring-white/10 p-3">
               <img src="/favicon.svg" alt="Route 39" className="w-full h-full object-contain drop-shadow-md" />
             </div>
-            <h2 className="text-white font-heading text-2xl font-bold tracking-tight">Route 39</h2>
+            <h2 className="text-white font-heading text-2xl font-bold tracking-tight"><NoticeBrand /></h2>
             <p className="text-emerald-200 text-sm mt-1 font-medium">Important Notice</p>
           </div>
 
@@ -422,7 +424,7 @@ export default function Layout({ children }) {
       const now = Date.now();
       if (window.lastChatSoundTime && now - window.lastChatSoundTime < 2000) return;
       window.lastChatSoundTime = now;
-      const audio = new Audio("/ringtone/text_message.mp3");
+      const audio = new Audio("/ringtone/chat_message.wav");
       audio.play().catch(e => console.log("Audio blocked"));
     };
 

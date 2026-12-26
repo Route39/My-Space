@@ -27,44 +27,12 @@ public class OpsOverlayPlugin extends Plugin {
         call.resolve();
     }
 
-    private boolean canDraw() {
-        return Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(getContext());
-    }
-
-    private boolean canFullScreen() {
-        if (Build.VERSION.SDK_INT < 34) return true;
-        NotificationManager nm = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
-        return nm.canUseFullScreenIntent();
-    }
-
     @PluginMethod
     public void getStatus(PluginCall call) {
         JSObject o = new JSObject();
-        o.put("overlay", canDraw());
-        o.put("fullScreen", canFullScreen());
+        o.put("overlay", true);
+        o.put("fullScreen", true);
         call.resolve(o);
-    }
-
-    /** Opens "Display over other apps" for this app. */
-    @PluginMethod
-    public void requestOverlayPermission(PluginCall call) {
-        Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:" + getContext().getPackageName()));
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(i);
-        call.resolve();
-    }
-
-    /** Android 14+: opens "Full-screen notifications" for this app. */
-    @PluginMethod
-    public void requestFullScreenPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT >= 34) {
-            Intent i = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                    Uri.parse("package:" + getContext().getPackageName()));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(i);
-        }
-        call.resolve();
     }
 
     /** Route the app was opened with from the overlay's "No" button / notification (e.g. "/attendance"). */
@@ -85,14 +53,14 @@ public class OpsOverlayPlugin extends Plugin {
     @PluginMethod
     public void isActive(PluginCall call) {
         JSObject o = new JSObject();
-        o.put("active", StillWorkingService.running);
+        o.put("active", ReminderReceiver.active(getContext()));
         call.resolve(o);
     }
 
     /** Stops the overlay + sound (used when the question is answered inside the app). */
     @PluginMethod
     public void stop(PluginCall call) {
-        getContext().stopService(new Intent(getContext(), StillWorkingService.class));
+        ReminderReceiver.cancel(getContext());
         call.resolve();
     }
 }

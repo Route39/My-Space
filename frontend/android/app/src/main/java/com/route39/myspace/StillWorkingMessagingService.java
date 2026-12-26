@@ -15,9 +15,7 @@ public class StillWorkingMessagingService extends FirebaseMessagingService {
     public void onMessageReceived(@NonNull RemoteMessage message) {
         String type = message.getData().get("type");
         if ("still_working".equals(type) || "checkout_reminder".equals(type)) {
-            Intent i = new Intent(this, StillWorkingService.class);
-            i.putExtra("mode", type);
-            ContextCompat.startForegroundService(this, i);
+            ReminderReceiver.show(this, type);
         }
     }
 }

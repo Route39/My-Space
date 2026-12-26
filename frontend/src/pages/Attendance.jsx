@@ -118,9 +118,9 @@ function StaffAttendance() {
   const [view, setView] = useState("list");
   const calMonth = month || todayIST().slice(0, 7);
 
-  const load = async (r = range, m = month) => { const { data } = await api.get("/attendance/me", { params: m ? { month: m } : { range: r } }); setData(data); };
+  const load = async (r = range, m = month) => { try { const { data } = await api.get("/attendance/me", { params: m ? { month: m } : { range: r } }); setData(data); } catch { toast.error("Could not load attendance", { id: "att" }); } };
   useEffect(() => { load(); }, []);
-  useEffect(() => { if (employee?.shift_id) api.get("/shifts").then((res) => setShift(res.data.find((s) => s.id === employee.shift_id) || null)); }, [employee]);
+  useEffect(() => { if (employee?.shift_id) api.get("/shifts").then((res) => setShift(res.data.find((s) => s.id === employee.shift_id) || null)).catch(() => {}); }, [employee]);
   const onRange = (r) => { setRange(r); setMonth(""); load(r, ""); };
   const onMonth = (m) => { setMonth(m); load(range, m); };
 
@@ -207,11 +207,13 @@ function AdminAttendance({ user }) {
     if (dept !== "all") params.department = dept;
     if (status !== "all") params.status = status;
     if (locFilter !== "all") params.location = locFilter;
-    const { data } = await api.get("/attendance", { params });
-    setRows(data);
+    try {
+      const { data } = await api.get("/attendance", { params });
+      setRows(data);
+    } catch { toast.error("Could not load attendance", { id: "att" }); }
   };
   useEffect(() => {
-    api.get("/departments").then((r) => setDepts(r.data));
+    api.get("/departments").then((r) => setDepts(r.data)).catch(() => {});
     api.get("/locations").then((r) => setLocs(r.data)).catch(() => {});
   }, []);
   useEffect(() => { load(); }, [date, dept, status, locFilter]);
@@ -220,9 +222,9 @@ function AdminAttendance({ user }) {
   const [hdReason, setHdReason] = useState("");
   const mark = async (empId, st, reason) => {
     if (!reason) { const r = rows.find((x) => x.employee_id === empId); setHdReason(""); setHd({ empId, name: r?.employee_name || r?.name || "", status: st }); return; }
-    await api.post("/attendance/mark", null, { params: { employee_id: empId, date, status: st, ...(reason ? { reason } : {}) } }); toast.success("Attendance updated"); load();
+    try { await api.post("/attendance/mark", null, { params: { employee_id: empId, date, status: st, ...(reason ? { reason } : {}) } }); toast.success("Attendance updated"); load(); return true; } catch { toast.error("Could not update attendance"); return false; }
   };
-  const submitHd = async () => { if (!hdReason.trim()) return; await mark(hd.empId, hd.status || "Half Day", hdReason.trim()); setHd(null); };
+  const submitHd = async () => { if (!hdReason.trim()) return; if (await mark(hd.empId, hd.status || "Half Day", hdReason.trim())) setHd(null); };
 
   const counts = { Present: 0, Late: 0, "Half Day": 0, Permission: 0, Absent: 0, Leave: 0, Holiday: 0, "Week Off": 0, "Work from Home": 0 };
   rows.forEach((r) => { if (counts[r.status] !== undefined) counts[r.status]++; });

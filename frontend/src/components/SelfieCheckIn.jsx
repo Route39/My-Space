@@ -1,3 +1,4 @@
+import stampApi from "@/lib/api";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Camera, X } from "lucide-react";
@@ -86,7 +87,7 @@ async function drawStamp(video, info) {
   const t = tileOf(info.lat, info.lng, MAP_ZOOM);
   const tileX = Math.floor(t.x), tileY = Math.floor(t.y);
   const px = (t.x - tileX) * 256, py = (t.y - tileY) * 256;
-  const tile = await loadImg(`https://tile.openstreetmap.org/${MAP_ZOOM}/${tileX}/${tileY}.png`);
+  const tile = await loadImg(`${stampApi.defaults.baseURL}/map-tile/${MAP_ZOOM}/${tileX}/${tileY}.png`);
   let pinX = mx + ms / 2, pinY = my + ms / 2;
   if (tile) {
     const sx = Math.min(Math.max(px - 64, 0), 128), sy = Math.min(Math.max(py - 64, 0), 128);

@@ -84,10 +84,16 @@ export default function LeaveApprovalPopup() {
 
   const canApprove = user?.role === "admin" || user?.role === "admin_staff";
 
+  const seenLeaves = useRef(null);
   const load = async () => {
     try {
       const { data } = await api.get("/leaves/pending");
       setPending(data);
+      const ids = data.map((l) => l.id);
+      if (seenLeaves.current && ids.some((id) => !seenLeaves.current.has(id))) {
+        new Audio("/ringtone/leave_request.wav").play().catch(() => {});
+      }
+      seenLeaves.current = new Set([...(seenLeaves.current || []), ...ids]);
     } catch (e) {}
     try {
       const { data } = await api.get("/leaves/came-to-work");
