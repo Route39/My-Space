@@ -98,8 +98,8 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
     ? <input type="number" step="0.5" value={p[k] ?? v} onChange={(ev) => setP({ ...p, [k]: ev.target.value })} className="w-20 text-center text-xl font-bold bg-white border border-emerald-300 rounded" />
     : <p className="text-2xl font-bold">{v}</p>;
   const slipNo = `RT39/${yy}/${mm}${String(e.employee_code || "").replace(/\D/g, "").slice(-2)}`;
-  const today = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
   const monthLabel = new Date(p.month + "-01").toLocaleDateString("en-IN", { timeZone: "UTC", month: "short", year: "numeric" });
+  const payPeriod = `01 ${monthLabel} – ${new Date(+yy, +mm, 0).getDate()} ${monthLabel}`;
 
   const txt = (k) => edit && k === "location"
     ? <select value={e.location ?? ""} onChange={(ev) => setE({ ...e, location: ev.target.value })} className="w-full bg-white border border-emerald-200 rounded px-1.5 py-0.5 text-xs">
@@ -188,7 +188,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
 
         <div className="flex flex-col items-center gap-2 mt-4 py-3 bg-emerald-50 border border-emerald-100 rounded-lg">
           <div className="flex items-center gap-2 bg-emerald-700 text-white px-4 sm:px-6 py-2.5 rounded-lg font-bold tracking-wide"><FileText className="w-5 h-5" /> SALARY PAYSLIP</div>
-          <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 px-4 text-xs"><span><b>Payslip No:</b> {slipNo}</span><span className="text-slate-300">|</span><span><b>Date:</b> {today}</span></div>
+          <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 px-4 text-xs"><span><b>Payslip No:</b> {slipNo}</span><span className="text-slate-300">|</span><span><b>Pay Period:</b> {payPeriod}</span></div>
         </div>
 
         <div className="mt-4 border border-emerald-100 rounded-lg">
@@ -243,7 +243,7 @@ export default function PayslipEdit({ readOnly = false, pid, autoPdf = false, on
               <table className="w-full text-xs">
                 <thead><tr className="bg-emerald-50 font-semibold"><td className="px-3 py-1.5">Description</td><td className="px-3 py-1.5 text-right">Amount (₹)</td></tr></thead>
                 <tbody>
-                  {row(`LOP (${lopDays} days)`, <span>{fmt(lop)}</span>)}
+                  {row(<>LOP ({lopDays} days)<div className="text-[10px] text-slate-500">₹{fmt(p.salary)} ÷ {dim} days = ₹{fmt(n(p.salary) / dim)} per day</div></>, <span>{fmt(lop)}</span>)}
                   {row("Provident Fund (PF)", amt("pf"))}
                   {row("ESI (Employee Share)", amt("esi"))}
                   {row("Salary Advance", amt("advance"))}

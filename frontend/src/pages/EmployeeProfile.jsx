@@ -253,6 +253,7 @@ export default function EmployeeProfile() {
                 <p className="text-xs text-slate-400">
                   {l.category}{l.category === "Half Day" ? ` (${l.half_day_type})` : l.category === "Permission" ? ` (${l.permission_hours} hrs)` : ""} · {shortDate(l.from_date)}{l.category === "Full Day" ? ` → ${shortDate(l.to_date)}` : ""}
                 </p>
+                {l.reason && <div className="text-xs text-slate-500 mt-0.5 italic break-words max-w-[220px]">Reason: {l.reason}</div>}
               </div>
               <StatusBadge status={l.status} />
             </div>

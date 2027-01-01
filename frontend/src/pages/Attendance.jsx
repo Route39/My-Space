@@ -90,7 +90,7 @@ function MonthCalendar({ month, history }) {
       <div className="grid grid-cols-7 gap-1 sm:gap-2">
         {cells.map((d, i) => {
           if (!d) return <div key={"e" + i} />;
-          const rec = byDate[`${month}-${String(d).padStart(2, "0")}`];
+          const rec = byDate[`${month}-${String(d).padStart(2, "0")}`] || (i % 7 === 0 ? { status: "Week Off" } : null);
           return (
             <div key={d} title={rec ? `${rec.status}${rec.hours ? " · " + rec.hours + "h" : ""}${rec.is_manual ? ` · Manually changed: ${rec.manual_from || "—"} → ${rec.manual_to || rec.status} by ${rec.changed_by_name || "Admin"}${rec.changed_by_role ? " (" + rec.changed_by_role + ")" : ""}${rec.status_reason ? " · Reason: " + rec.status_reason : ""}` : ""}` : ""}
               className={`rounded-lg sm:rounded-xl min-h-[44px] sm:min-h-[64px] p-1 sm:p-2 flex flex-col justify-between border border-slate-100 ${rec ? CAL_COLORS[rec.status] || "bg-slate-100 text-slate-600" : "bg-white text-slate-400"}`}>

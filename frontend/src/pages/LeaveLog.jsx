@@ -41,11 +41,11 @@ export default function LeaveLog() {
               : list.map((l) => (
                 <tr key={l.id}>
                   <td className="px-5 py-3 font-medium text-slate-800">{l.employee_name}</td>
-                  <td className="px-5 py-3">{l.leave_type}{l.category && l.category !== l.leave_type ? ` · ${l.category}` : ""}</td>
+                  <td className="px-5 py-3">{l.leave_type}{l.category && l.category !== l.leave_type ? ` · ${l.category}` : ""}{l.reason && <div className="text-xs text-slate-500 mt-0.5 italic break-words max-w-[220px]">Reason: {l.reason}</div>}</td>
                   <td className="px-5 py-3">{fmtDay(l.from_date)}{l.to_date && l.to_date !== l.from_date ? ` – ${fmtDay(l.to_date)}` : ""}</td>
                   <td className="px-5 py-3 text-slate-500">{fmt(l.created_at)}</td>
                   <td className="px-5 py-3"><StatusBadge status={l.status} /></td>
-                  <td className="px-5 py-3">{l.decided_by ? <b>{l.decided_by}</b> : "—"}{l.decision_reason && <div className="mt-1 text-xs text-slate-600 italic">Reason: {l.decision_reason}</div>}{l.postponed && l.postponed_from && <div className="mt-1 text-xs text-amber-700">Postponed from {new Date(l.postponed_from).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</div>}</td>
+                  <td className="px-5 py-3">{l.decided_by ? <b>{l.decided_by}</b> : "—"}{l.decision_reason && <div className="mt-1 text-xs text-slate-600 italic">Reason: {l.decision_reason}</div>}{l.postponed && l.postponed_from && <div className="mt-1 text-xs text-amber-700">Postponed from {new Date(l.postponed_from).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}</div>}{l.rejected_days?.length > 0 && <div className="mt-1 text-xs text-red-600">Leave request for {l.rejected_days.map((d) => fmtDay(d) + (l.rejected_reasons?.[d] ? ` (Reason: ${l.rejected_reasons[d]})` : "")).join(", ")} was rejected</div>}</td>
                   <td className="px-5 py-3 text-slate-500">{fmt(l.decided_at)}</td>
                 </tr>))}
           </tbody>

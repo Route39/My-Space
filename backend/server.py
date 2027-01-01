@@ -482,6 +482,75 @@ async def get_late_rules(org_id: str) -> tuple:
     return (c.get("late_penalty") or LATE_PENALTY, c.get("half_day_after") or HALF_DAY_AFTER)
 
 
+def permission_covers(leave: dict, check_in: str, shift: Optional[dict]) -> bool:
+    """True if this permission covers the shift start and the employee came by its end (+ grace)."""
+    if not (leave.get("permission_from") and leave.get("permission_to")):
+        return False
+    s = shift or {}
+    sh, sm = parse_hm(s.get("start_time") or "09:30")
+    fh, fm = parse_hm(leave["permission_from"])
+    th, tm = parse_hm(leave["permission_to"])
+    grace = s.get("grace_minutes", 10)
+    ci = datetime.fromisoformat(check_in)
+    return fh * 60 + fm <= sh * 60 + sm + grace and ci.hour * 60 + ci.minute <= th * 60 + tm + grace
+
+
+async def refresh_month_lates(employee_id: str, org_id: str, month: str):
+    """Lates covered by a pending/approved permission don't count; later lates are renumbered. Admin-set statuses stay."""
+    emp = await db.employees.find_one({"id": employee_id, "org_id": org_id}, {"_id": 0}) or {}
+    shift = await db.shifts.find_one({"id": emp.get("shift_id")}, {"_id": 0}) if emp.get("shift_id") else None
+    limit, _ = await get_policy(org_id)
+    penalty, _ = await get_late_rules(org_id)
+    perms = {}
+    for l in await db.leaves.find({"employee_id": employee_id, "org_id": org_id, "category": "Permission",
+                                   "status": {"$in": ["Pending", "Approved"]}, "from_date": {"$regex": f"^{month}"}}, {"_id": 0}).to_list(100):
+        perms.setdefault(l["from_date"][:10], []).append(l)
+    rows = await db.attendance.find({"employee_id": employee_id, "org_id": org_id, "date": {"$regex": f"^{month}"},
+                                     "check_in": {"$nin": [None, ""]}}, {"_id": 0}).sort("date", 1).to_list(100)
+    count, changed = 0, False
+    for a in rows:
+        st, manual = a.get("status"), bool(a.get("is_manual"))
+        today_perms = perms.get(a["date"][:10], [])
+        covered = any(permission_covers(l, a["check_in"], shift) for l in today_perms)
+        late = st == "Late" or bool(a.get("late_checkin"))
+        by_late = not manual and (st == "Late" or (st == penalty and str(a.get("status_reason") or "").startswith("Late check-in no.")))
+        sets, clear_reason = {}, False
+        if late and covered and not (manual and st == "Late"):
+            late, changed = False, True
+            sets = {"late_checkin": False, "late_excused": True}
+            if by_late:
+                sets["status"], clear_reason = "Present", True
+        elif a.get("late_excused") and not covered and not manual:  # permission was rejected or moved
+            late, changed = True, True
+            sets = {"late_checkin": True, "late_excused": False}
+            by_late = st in ("Present", "Permission", "Late")
+        elif st == "Permission" and not today_perms and not manual:
+            if late:
+                by_late = changed = True
+            else:
+                sets["status"] = "Present"
+        if late:
+            count += 1
+            if changed and by_late:
+                sets["status"] = penalty if count > limit else "Late"
+                if sets["status"] == "Late":
+                    clear_reason = True
+                else:
+                    sets.update(status_reason=f"Late check-in no. {count} this month (only {limit} allowed)", status_reason_by="System")
+        if sets:
+            upd = {"$set": sets}
+            if clear_reason:
+                upd["$unset"] = {"status_reason": "", "status_reason_by": "", "status_reason_at": ""}
+            await db.attendance.update_one({"id": a["id"]}, upd)
+
+
+async def safe_refresh_lates(employee_id: str, org_id: str, month: str):
+    try:
+        await refresh_month_lates(employee_id, org_id, month)
+    except Exception as e:  # never block check-in or leave approval
+        print("late refresh failed:", e)
+
+
 def is_week_off(date_str: str) -> bool:
     return date.fromisoformat(date_str).weekday() == 6
 
@@ -1337,7 +1406,7 @@ async def update_my_profile(body: UserProfileUpdateIn, user: dict = Depends(get_
     if body.email is not None:
         new_email = body.email.lower().strip()
         if new_email != (user.get("email") or "").lower():
-            if await db.users.find_one({"email": new_email, "id": {"$ne": user["id"]}}, {"_id": 1}):
+            if new_email and await db.users.find_one({"email": new_email, "id": {"$ne": user["id"]}}, {"_id": 1}):
                 raise HTTPException(status_code=409, detail="This email is already used by another account")
         updates["email"] = new_email
     if body.password:
@@ -1495,6 +1564,8 @@ def haversine_m(lat1, lng1, lat2, lng2) -> float:
 
 async def release_leave_day(emp: dict, day: str, org_id: str):
     """Employee checked in on an approved full-day leave: drop that day from the leave and give the balance back."""
+    if is_week_off(day):
+        return
     lv = await db.leaves.find_one({"employee_id": emp["id"], "status": "Approved",
                                    "from_date": {"$lte": day}, "to_date": {"$gte": day},
                                    "category": {"$nin": ["Half Day", "Permission"]},
@@ -1620,6 +1691,14 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
                                        "half_day_type": {"$regex": "1st|first|2nd|second", "$options": "i"}}, {"_id": 0, "id": 1})
     ci = now_ist().isoformat()
     status = compute_status(ci, shift)
+    # Permission applied for this morning (pending or approved): not late until it ends
+    late_excused = False
+    if status == "Late" and not is_week_off(today):
+        for l in await db.leaves.find({"employee_id": emp["id"], "category": "Permission", "from_date": today,
+                                       "status": {"$in": ["Pending", "Approved"]}}, {"_id": 0}).to_list(20):
+            if permission_covers(l, ci, shift):
+                status, late_excused = "Present", True
+    await safe_refresh_lates(emp["id"], user["org_id"], today[:7])
     
     late_limit, _ = await get_policy(user["org_id"])
     late_checkin = False
@@ -1645,7 +1724,7 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
 
     if existing:
         new_status = status if (hd_reason or existing.get("status") in ("Leave", "Week Off", "Permission", "Absent")) else existing.get("status", status)
-        upd = {"check_in": ci, "check_out": None, "hours": 0, "auto_checkout": False, "status": new_status, "late_checkin": late_checkin, **geo}
+        upd = {"check_in": ci, "check_out": None, "hours": 0, "auto_checkout": False, "status": new_status, "late_checkin": late_checkin, "late_excused": late_excused, **geo}
         if hd_reason:
             upd.update(hd_reason)
         elif new_status == "Half Day" and not existing.get("status_reason"):
@@ -1659,7 +1738,7 @@ async def checkin(body: Optional[CheckInIn] = None, user: dict = Depends(get_cur
     else:
         doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
                "date": today, "check_in": ci, "check_out": None, "hours": 0, "status": status,
-               "late_checkin": late_checkin, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {}), **(hd_reason or {})}
+               "late_checkin": late_checkin, "late_excused": late_excused, **geo, **({"status_reason": f"Late check-in no. {late_count} this month (only {late_limit} allowed)", "status_reason_by": "System"} if status == "Half Day" else {}), **(hd_reason or {})}
         doc["day_key"] = f"{emp['id']}:{today}"
         try:
             await db.attendance.insert_one(doc)
@@ -2331,6 +2410,7 @@ async def my_attendance(range: str = "month", month: Optional[str] = None, user:
     if todoc:
         todoc["server_now"] = now_ist().isoformat()
     await attach_manual_history(hist + ([todoc] if todoc else []))
+    await fill_leave_info(user["org_id"], hist + [todoc])
     return {"today": todoc, "history": hist}
 
 
@@ -2356,7 +2436,7 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
         a = att_map.get(e["id"])
         if a:
             st = a["status"]
-        elif e["id"] in leave_ids:
+        elif e["id"] in leave_ids and not is_week_off(d):
             st = "Leave"
         elif is_week_off(d):
             st = "Week Off"
@@ -2386,6 +2466,7 @@ async def all_attendance(date: Optional[str] = None, department: Optional[str] =
     for r in rows:
         r.update(manual_fields(_amap.get(r.get("attendance_id"))))
     await attach_manual_history(rows, id_key="attendance_id")
+    await fill_leave_info(user["org_id"], rows, day=d)
     if status and status != "all":
         rows = [r for r in rows if r["status"] == status]
     return rows
@@ -2425,6 +2506,8 @@ async def employee_month_attendance(emp_id: str, month: Optional[str] = None,
             st = "Absent"
         else:
             st = None
+        if st == "Leave" and d.weekday() == 6 and not (a or {}).get("check_in"):
+            st = "Week Off"
         if st:
             summary[st] = summary.get(st, 0) + 1
         days.append({"date": ds, "status": st, **manual_fields(a),
@@ -2435,6 +2518,7 @@ async def employee_month_attendance(emp_id: str, month: Optional[str] = None,
                      "check_in_place": a.get("check_in_place") if a else None,
                      "check_in_distance_m": a.get("check_in_distance_m") if a else None})
         d += timedelta(days=1)
+    await fill_leave_info(user["org_id"], days, emp_id=emp_id)
     return {"employee_id": emp_id, "month": m, "days": days, "summary": summary}
 
 
@@ -2478,7 +2562,7 @@ async def effective_status(org_id: str, employee_id: str, date_str: str, existin
         return existing.get("status")
     leave = await db.leaves.find_one({"org_id": org_id, "employee_id": employee_id, "status": "Approved",
                                       "from_date": {"$lte": date_str}, "to_date": {"$gte": date_str}})
-    if leave:
+    if leave and not is_week_off(date_str):
         return "Leave"
     if is_week_off(date_str):
         return "Week Off"
@@ -2568,6 +2652,50 @@ def days_between(a: str, b: str) -> int:
     return (d2 - d1).days + 1
 
 
+def leave_days(l: dict) -> float:
+    """Leave days without Sundays (weekly off) and days the employee came to work."""
+    if l.get("category") == "Half Day":
+        return 0.5
+    if l.get("category") == "Permission":
+        return 1
+    d, end = date.fromisoformat(l["from_date"][:10]), date.fromisoformat((l.get("to_date") or l["from_date"])[:10])
+    n = 0
+    while d <= end:
+        if d.weekday() != 6 and d.isoformat() not in (l.get("worked_dates") or []):
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+def with_leave_days(leaves: list) -> list:
+    for l in leaves:
+        l["days"] = leave_days(l)
+    return leaves
+
+
+def check_not_only_sunday(category: str, start: str, end: str):
+    if category != "Permission" and leave_days({"from_date": start, "to_date": end}) == 0:
+        raise HTTPException(status_code=400, detail="Sunday is already a weekly off. No leave needed.")
+
+
+async def fill_leave_info(org_id: str, rows: list, emp_id: str = None, day: str = None):
+    """Sunday marked Leave shows as Week Off; other leave days show the employee's reason."""
+    rows = [x for x in rows if x and x.get("status") == "Leave"]
+    if not rows:
+        return
+    ids = list({x.get("employee_id") or emp_id for x in rows})
+    days = [x.get("date") or day for x in rows]
+    lvs = await db.leaves.find({"org_id": org_id, "employee_id": {"$in": ids}, "status": "Approved", "from_date": {"$lte": max(days)},
+                                "to_date": {"$gte": min(days)}}, {"_id": 0}).to_list(None)
+    for x, ds in zip(rows, days):
+        if is_week_off(ds) and not x.get("check_in"):
+            x["status"] = "Week Off"
+            continue
+        l = next((l for l in lvs if l["employee_id"] == (x.get("employee_id") or emp_id) and l["from_date"] <= ds <= l["to_date"]), None)
+        if l and l.get("reason") and not x.get("status_reason"):
+            x["status_reason"], x["status_reason_by"] = l["reason"], l.get("employee_name")
+
+
 def leave_label(d):
     cat = d.get("category") or "Full Day"; lt = d.get("leave_type") or "Leave"
     if cat == "Permission":
@@ -2608,6 +2736,7 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="To date must be after from date")
     if body.category in ("Half Day", "Permission") and body.from_date != body.to_date:
         raise HTTPException(status_code=400, detail=f"{body.category} must be for one day only")
+    check_not_only_sunday(body.category, body.from_date, body.to_date)
     if body.category == "Permission":
         used, perm_limit = await permission_usage(emp["id"], user["org_id"], body.from_date[:7])
         if used >= perm_limit:
@@ -2615,7 +2744,7 @@ async def apply_leave(body: LeaveIn, user: dict = Depends(get_current_user)):
     doc = {"id": uid(), "org_id": user["org_id"], "employee_id": emp["id"],
            "employee_name": emp["name"], "leave_type": "Permission" if body.category == "Permission" else body.leave_type,
            "from_date": body.from_date, "to_date": body.to_date,
-           "days": 0.5 if body.category == "Half Day" else days_between(body.from_date, body.to_date),
+           "days": leave_days(body.model_dump()),
            "reason": body.reason, "status": "Pending",
            "category": body.category,
            "half_day_type": body.half_day_type,
@@ -2680,7 +2809,7 @@ async def monthly_leave_balance(emp_id: str) -> dict:
         worked = l.get("worked_dates") or []  # came to work on these leave days
         d, end = date.fromisoformat(l["from_date"][:10]), date.fromisoformat(l["to_date"][:10])
         while d <= end:
-            if d.isoformat()[:7] == ym and d.isoformat() not in worked:
+            if d.weekday() != 6 and d.isoformat()[:7] == ym and d.isoformat() not in worked:
                 used += 1
             d += timedelta(days=1)
     return {"employee_id": emp_id, "casual": MONTHLY_LEAVE_LIMIT, "sick": 0,
@@ -2720,7 +2849,7 @@ async def my_leaves(user: dict = Depends(get_current_user)):
         return {"balance": None, "leaves": []}
     bal = await monthly_leave_balance(emp["id"])
     leaves = await db.leaves.find({"employee_id": emp["id"]}, {"_id": 0}).sort("applied_at", -1).to_list(100)
-    return {"balance": bal, "leaves": leaves}
+    return {"balance": bal, "leaves": with_leave_days(leaves)}
 
 
 def is_leave_admin(user: dict) -> bool:
@@ -2771,7 +2900,7 @@ async def pending_leaves(user: dict = Depends(require_leave_admin())):
         for l in leaves:
             emp = await db.employees.find_one({"id": l["employee_id"], "org_id": user["org_id"]}, {"_id": 0, "phone": 1})
             l["phone"] = (emp or {}).get("phone", "")
-    return leaves
+    return with_leave_days(leaves)
 
 @api.get("/leaves/came-to-work")
 async def came_to_work_leaves(user: dict = Depends(require_leave_admin())):
@@ -2788,7 +2917,7 @@ async def list_leaves(user: dict = Depends(require_leave_admin())):
     emps = await list_employees(user)
     ids = [e["id"] for e in emps]
     leaves = await db.leaves.find({"employee_id": {"$in": ids}}, {"_id": 0}).sort("applied_at", -1).to_list(300)
-    return leaves
+    return with_leave_days(leaves)
 
 
 @api.get("/leaves/approved")
@@ -2798,9 +2927,9 @@ async def list_approved_leaves(user: dict = Depends(get_current_user)):
     # Return approved leaves for everyone in the org so staff can plan their own leaves
     leaves = await db.leaves.find(
         {"employee_id": {"$in": ids}, "status": "Approved"}, 
-        {"_id": 0, "reason": 0} # hide reason for privacy
+        {"_id": 0, "reason": 0, "decision_reason": 0, "rejected_reasons": 0} # hide reason for privacy
     ).sort("applied_at", -1).to_list(300)
-    return leaves
+    return with_leave_days(leaves)
 
 
 @api.put("/leaves/{leave_id}/approve")
@@ -2809,7 +2938,7 @@ async def approve_leave(leave_id: str, payload: dict = None, user: dict = Depend
     leave = await db.leaves.find_one({"id": leave_id, "org_id": user["org_id"]}, {"_id": 0})
     if not leave:
         raise HTTPException(status_code=404, detail="Not found")
-    res = await db.leaves.update_one({"id": leave_id, "org_id": user["org_id"], "status": {"$in": ["Pending", "Rejected"]}}, {"$set": {"status": "Approved", "decided_by": user.get("name"), "decided_by_role": user.get("role"), "decision_reason": reason, "decision_seen": False, "decided_at": datetime.now(timezone.utc).isoformat()}})
+    res = await db.leaves.update_one({"id": leave_id, "org_id": user["org_id"], "status": {"$in": ["Pending", "Rejected"]}}, {"$set": {"status": "Approved", "days": leave_days(leave), "decided_by": user.get("name"), "decided_by_role": user.get("role"), "decision_reason": reason, "decision_seen": False, "decided_at": datetime.now(timezone.utc).isoformat()}})
     if res.modified_count == 0:
         raise HTTPException(status_code=400, detail="Leave already processed")
     # deduct balance & mark attendance leave
@@ -2832,10 +2961,12 @@ async def approve_leave(leave_id: str, payload: dict = None, user: dict = Depend
             await apply_attendance_mark(leave["employee_id"], d.isoformat(), "Half Day", user, "Leave approved", manual=False)
         elif cat == "Permission":
             await apply_attendance_mark(leave["employee_id"], d.isoformat(), perm_status, user, "System update" if perm_status == "Half Day" else None, manual=False)
-        else:
+        elif d.weekday() != 6:  # Sunday stays Week Off
             status_to_mark = "Work from Home" if leave["leave_type"] == "Work from Home" else "Leave"
             await apply_attendance_mark(leave["employee_id"], d.isoformat(), status_to_mark, user, manual=False)
         d += timedelta(days=1)
+    if leave.get("category") == "Permission":
+        await safe_refresh_lates(leave["employee_id"], user["org_id"], leave["from_date"][:7])
     emp_user = await db.users.find_one({"employee_id_ref": leave["employee_id"]})
     if emp_user:
         await create_notification(emp_user["id"], "leave", f"Your {leave_label(leave)} on {leave['from_date']}{(' to ' + leave['to_date']) if leave.get('to_date') and leave['to_date'] != leave['from_date'] else ''} was approved by {user.get('name')}{(' | Reason: ' + reason) if reason else ''}")
@@ -2859,6 +2990,7 @@ async def postpone_leave(leave_id: str, payload: dict = None, user: dict = Depen
         raise HTTPException(status_code=400, detail="Invalid new date")
     if nt < nf:
         raise HTTPException(status_code=400, detail="To date is before From date")
+    check_not_only_sunday(leave.get("category"), nf.isoformat(), nt.isoformat())
     # Only the first click can move this leave to Pending; a second click stops here
     claimed = await db.leaves.find_one_and_update(
         {"id": leave_id, "org_id": user["org_id"], "status": leave["status"],
@@ -2877,14 +3009,18 @@ async def postpone_leave(leave_id: str, payload: dict = None, user: dict = Depen
     upd = {"postponed": True, "postponed_from": leave["from_date"], "postponed_from_to": leave.get("to_date"),
            "from_date": nf.isoformat(), "to_date": nt.isoformat()}
     if leave.get("category") == "Full Day":
-        upd["days"] = (nt - nf).days + 1
+        upd["days"] = leave_days({"from_date": nf.isoformat(), "to_date": nt.isoformat()})
     await db.leaves.update_one({"id": leave_id, "org_id": user["org_id"]}, {"$set": upd})
+    if leave.get("category") == "Permission":
+        await safe_refresh_lates(leave["employee_id"], user["org_id"], leave["from_date"][:7])
     return await approve_leave(leave_id, {"reason": (payload.get("reason") or "").strip()}, user)
 
 
 @api.put("/leaves/{leave_id}/reject")
 async def reject_leave(leave_id: str, payload: dict = None, user: dict = Depends(require_leave_admin())):
     reason = ((payload or {}).get("reason") or "").strip()
+    if reason == "":
+        raise HTTPException(status_code=400, detail="Please enter a reason for rejecting")
     leave = await db.leaves.find_one({"id": leave_id, "org_id": user["org_id"]}, {"_id": 0})
     if not leave:
         raise HTTPException(status_code=404, detail="Not found")
@@ -2900,6 +3036,8 @@ async def reject_leave(leave_id: str, payload: dict = None, user: dict = Depends
             if att and not att.get("check_in") and att.get("status") in ("Leave", "Half Day", "Permission", "Work from Home"):
                 await db.attendance.delete_one({"id": att["id"]})
             d += timedelta(days=1)
+    if leave.get("category") == "Permission":
+        await safe_refresh_lates(leave["employee_id"], user["org_id"], leave["from_date"][:7])
     await post_leave_update(user["org_id"], f"❌ {leave['employee_name']}'s {leave_label(leave)} was rejected by {user.get('name')}", user["id"])
     emp_user = await db.users.find_one({"employee_id_ref": leave["employee_id"]})
     if emp_user:
@@ -2920,9 +3058,13 @@ async def reject_leave_date(leave_id: str, body: RejectDateIn, user: dict = Depe
         raise HTTPException(status_code=404, detail="Not found")
     day = body.date
     reason = (body.reason or "").strip()
+    if reason == "":
+        raise HTTPException(status_code=400, detail="Please enter a reason for rejecting")
     if leave.get("status") != "Approved" or not (leave["from_date"] <= day <= leave["to_date"]):
         raise HTTPException(status_code=400, detail="This date is not part of an approved leave")
     worked = leave.get("worked_dates") or []
+    if is_week_off(day) and leave.get("category") != "Permission":
+        raise HTTPException(status_code=400, detail="Sunday is a weekly off, not a leave day")
     if day in worked:
         raise HTTPException(status_code=400, detail="Employee already came to work on this date")
 
@@ -2930,15 +3072,16 @@ async def reject_leave_date(leave_id: str, body: RejectDateIn, user: dict = Depe
     all_days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
     pos = all_days.index(day)
     # dates still on leave before and after the rejected one
-    parts = [p for p in (all_days[:pos], all_days[pos + 1:]) if any(d not in worked for d in p)]
+    parts = [p for p in (all_days[:pos], all_days[pos + 1:]) if p and leave_days({"from_date": p[0], "to_date": p[-1], "worked_dates": worked})]
     if not parts:  # nothing else left, so this is a normal full rejection
         return await reject_leave(leave_id, {"reason": reason}, user)
 
     note = (leave.get("rejected_days") or []) + [day]
 
     def part_fields(p):
-        return {"from_date": p[0], "to_date": p[-1], "days": len([d for d in p if d not in worked]),
-                "worked_dates": [d for d in worked if d in p], "rejected_days": note}
+        return {"from_date": p[0], "to_date": p[-1], "days": leave_days({"from_date": p[0], "to_date": p[-1], "worked_dates": worked}),
+                "worked_dates": [d for d in worked if d in p], "rejected_days": note,
+                "rejected_reasons": {**(leave.get("rejected_reasons") or {}), day: reason}}
 
     res = await db.leaves.update_one(
         {"id": leave_id, "status": "Approved", "from_date": leave["from_date"], "to_date": leave["to_date"]},
@@ -3411,7 +3554,7 @@ async def dashboard(user: dict = Depends(get_current_user)):
         })
         # Check if they are officially on leave today (Approved leaves automatically set todoc status to Leave)
         is_on_leave = False
-        if todoc and todoc.get("status") == "Leave":
+        if todoc and todoc.get("status") == "Leave" and not is_week_off(today):
             is_on_leave = True
             
         out["is_on_leave_today"] = is_on_leave

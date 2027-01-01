@@ -4,14 +4,14 @@ import { LogOut, Mail, Phone, Building2, Calendar, MapPin, Pencil, Trash2, KeyRo
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, StatusBadge } from "@/components/common";
 import { Button } from "@/components/ui/button";
-import { money, dateStr } from "@/lib/format";
+import { money, dateStr, todayIST } from "@/lib/format";
 import api from "@/lib/api";
 import { toast } from "sonner";
 import { locationOptions } from "@/lib/locations";
 
 
 export default function Profile() {
-  const { user, employee, logout, loadUser } = useAuth();
+  const { user, employee, logout, refresh } = useAuth();
   const navigate = useNavigate();
   const roleLabel = { admin: "Admin", admin_staff: "Admin + Staff", team_leader: "Team Leader", staff: "Staff" }[user.role];
   const [showEdit, setShowEdit] = useState(false);
@@ -56,6 +56,11 @@ export default function Profile() {
           <p className="text-sm text-slate-400">Monthly Salary</p>
           <p className="font-heading text-2xl font-bold text-slate-900 mt-1">{money(employee.monthly_salary)}</p>
           <p className="text-xs text-slate-400 mt-0.5">{employee.salary_type}</p>
+          {(() => {
+            const [y, m] = todayIST().split("-").map(Number);
+            const days = new Date(y, m, 0).getDate();
+            return <p className="text-xs text-slate-500 mt-2">This month: {money(employee.monthly_salary)} ÷ {days} days = ₹{(Number(employee.monthly_salary || 0) / days).toFixed(2)} per day</p>;
+          })()}
         </div>
       )}
 
@@ -93,7 +98,7 @@ export default function Profile() {
           onClose={() => setShowEdit(false)}
           onSuccess={() => {
             setShowEdit(false);
-            loadUser(); // refresh user state globally
+            refresh(); // refresh user state globally
           }}
         />
       )}
@@ -256,7 +261,7 @@ function EditProfileModal({ user, employee, onClose, onSuccess }) {
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Email Address</label>
-              <input required type="email" value={data.email} onChange={(e) => setData({ ...data, email: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
+              <input type="email" value={data.email} onChange={(e) => setData({ ...data, email: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Phone Number</label>
@@ -271,11 +276,11 @@ function EditProfileModal({ user, employee, onClose, onSuccess }) {
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Department</label>
-              <input type="text" value={data.department} onChange={(e) => setData({ ...data, department: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
+              <input type="text" disabled={!canEditJoin} title={canEditJoin ? "" : "Only Admin can change this"} value={data.department} onChange={(e) => setData({ ...data, department: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Designation</label>
-              <input type="text" value={data.designation} onChange={(e) => setData({ ...data, designation: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
+              <input type="text" disabled={!canEditJoin} title={canEditJoin ? "" : "Only Admin can change this"} value={data.designation} onChange={(e) => setData({ ...data, designation: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors" />
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Joining Date</label>
@@ -284,7 +289,7 @@ function EditProfileModal({ user, employee, onClose, onSuccess }) {
             </div>
             <div className="col-span-2 sm:col-span-1">
               <label className="block text-xs font-semibold text-slate-500 mb-1.5 uppercase">Salary Type</label>
-              <select value={data.salary_type} onChange={(e) => setData({ ...data, salary_type: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors">
+              <select disabled={!canEditJoin} title={canEditJoin ? "" : "Only Admin can change this"} value={data.salary_type} onChange={(e) => setData({ ...data, salary_type: e.target.value })} className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 outline-none focus:border-emerald-500 transition-colors">
                 <option value="Monthly">Monthly</option>
                 <option value="Hourly">Hourly</option>
               </select>

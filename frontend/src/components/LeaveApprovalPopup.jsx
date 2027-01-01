@@ -129,13 +129,14 @@ export default function LeaveApprovalPopup() {
     } catch (e) { toast.error(e?.response?.data?.detail || "Postpone failed"); }
   };
   const act = async (id, action) => {
+    if (action === "reject" && (reasons[id] || "").trim() === "") { toast.error("Please enter a reason for rejecting"); return; }
     try {
       await api.put(`/leaves/${id}/${action}`, { reason: (reasons[id] || "").trim() });
       setReasons((r) => ({ ...r, [id]: "" }));
       toast.success(action === "approve" ? "Leave approved" : "Leave rejected");
       load();
     } catch (e) {
-      toast.error("Action failed");
+      toast.error(e?.response?.data?.detail || "Action failed");
     }
   };
 
@@ -233,7 +234,7 @@ export default function LeaveApprovalPopup() {
               </span>
             </p>
             {l.reason && <p className="text-xs text-slate-600 mb-3 italic">"{l.reason}"</p>}
-            <textarea data-nodrag rows={2} value={reasons[l.id] || ""} onChange={(e) => setReasons((r) => ({ ...r, [l.id]: e.target.value }))} onPointerDown={(e) => e.stopPropagation()} placeholder="Reason (optional)" className="w-full mb-2 text-xs p-2 rounded-lg border border-slate-200 bg-white select-text cursor-text focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-none" />
+            <textarea data-nodrag rows={2} value={reasons[l.id] || ""} onChange={(e) => setReasons((r) => ({ ...r, [l.id]: e.target.value }))} onPointerDown={(e) => e.stopPropagation()} placeholder="Reason (required to reject)" className="w-full mb-2 text-xs p-2 rounded-lg border border-slate-200 bg-white select-text cursor-text focus:outline-none focus:ring-1 focus:ring-emerald-500 resize-none" />
             <div className="grid grid-cols-3 gap-1.5" data-nodrag>
               <Button size="sm" onClick={() => act(l.id, "approve")} className="w-full min-w-0 px-1 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs">
                 <Check className="w-3.5 h-3.5 mr-1" /> Approve
